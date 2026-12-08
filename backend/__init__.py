@@ -1,0 +1,1 @@
+"""AcademicPDFCleaner backend package."""

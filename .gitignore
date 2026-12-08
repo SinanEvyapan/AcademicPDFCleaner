@@ -1,0 +1,37 @@
+# Documents, scans and generated results are private: never commit them
+*.pdf
+*.PDF
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+output/
+temp/
+preview/
+previews/
+samples/
+sample_scans/
+test_scans/
+
+# Build products and environments
+.venv/
+venv/
+*.app/
+dist/
+build/
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+
+# Local / machine specific
+.DS_Store
+*.log
+.env
+.env.*
+.claude/
+.vscode/
+.idea/
+# Finder alias left behind by dragging the app around
+/AcademicPDFCleaner
