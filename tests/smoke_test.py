@@ -34,6 +34,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -43,6 +44,14 @@ from PIL import Image, ImageDraw, ImageFont
 os.environ["APC_DISABLE_NOTIFICATIONS"] = "1"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _find_app_bundle() -> Optional[Path]:
+    """The .app is built locally by install_mac.sh and git-ignored: use whichever copy is installed."""
+    for cand in (ROOT_DIR / "AcademicPDFCleaner.app", Path("/Applications/AcademicPDFCleaner.app")):
+        if cand.is_dir():
+            return cand
+    return None
 sys.path.insert(0, str(ROOT_DIR))
 
 from backend.desktop_main import extract_cli_pdf_paths, pick_available_port
@@ -699,7 +708,9 @@ def run_unit_restoration_checks() -> None:
     ) * 5
     langs_tr, shares_tr = select_strict_ocr_languages(tur_body + bib)
     print(f"Turkish body + English bibliography -> {langs_tr} {shares_tr}")
-    assert langs_tr == ["tur"], f"Expected 'tur' alone for >95% Turkish body prose, got {langs_tr}"
+    assert langs_tr == ["tur", "eng"], f"Turkish body + English sources must give tur+eng, got {langs_tr}"
+    assert select_strict_ocr_languages(tur_body + bib, auto_secondary=False)[0] == ["tur"], "Primary-only override"
+    assert select_strict_ocr_languages(tur_body)[0] == ["tur"], "Pure Turkish prose must stay 'tur' alone"
     mixed = tur_body + (
         "This chapter examines the social networks of migrants and their relations with the city. "
         "The findings show that these families have strong ties with their villages.\n"
@@ -936,17 +947,22 @@ def run_launch_and_resource_checks() -> None:
     from backend.engine import page_worker_limit
 
     # A copy far from the project (like /Applications) must still find the project and import the app
+    bundle = _find_app_bundle()
     with tempfile.TemporaryDirectory(prefix="apc_moved_") as tmp:
         moved = Path(tmp) / "Some Folder ü" / "AcademicPDFCleaner.app"
         moved.parent.mkdir()
-        subprocess.run(["/usr/bin/ditto", str(ROOT_DIR / "AcademicPDFCleaner.app"), str(moved)], check=True)
-        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(moved)], check=True)
-        run = subprocess.run(
-            [str(moved / "Contents" / "MacOS" / "AcademicPDFCleaner")],
-            capture_output=True, text=True, cwd="/", timeout=90,
-            env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "APC_SELF_TEST": "1", "APC_NO_ALERTS": "1"},
-        )
-        assert run.returncode == 0 and f"APC_SELF_TEST ok {ROOT_DIR}" in run.stdout, (run.returncode, run.stderr)
+        if bundle is None:
+            bundle = moved  # nothing installed: skip the relocation check below
+        else:
+            subprocess.run(["/usr/bin/ditto", str(bundle), str(moved)], check=True)
+        if moved.is_dir():
+            subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(moved)], check=True)
+            run = subprocess.run(
+                [str(moved / "Contents" / "MacOS" / "AcademicPDFCleaner")],
+                capture_output=True, text=True, cwd="/", timeout=90,
+                env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "APC_SELF_TEST": "1", "APC_NO_ALERTS": "1"},
+            )
+            assert run.returncode == 0 and f"APC_SELF_TEST ok {ROOT_DIR}" in run.stdout, (run.returncode, run.stderr)
 
     first = claim_server_socket(0)
     taken = first.getsockname()[1]
@@ -982,19 +998,21 @@ def run_smoke_tests() -> None:
 
     # Verify AcademicPDFCleaner.app bundle & absence of legacy .command script
     assert not (ROOT_DIR / "Launch_PDF_Cleaner.command").exists(), "Legacy .command file should be removed"
-    app_bundle = ROOT_DIR / "AcademicPDFCleaner.app"
-    exe_path = app_bundle / "Contents" / "MacOS" / "AcademicPDFCleaner"
-    icns_path = app_bundle / "Contents" / "Resources" / "AppIcon.icns"
-    plist_path = app_bundle / "Contents" / "Info.plist"
-
-    assert app_bundle.is_dir(), "AcademicPDFCleaner.app missing"
-    assert exe_path.is_file() and os.access(exe_path, os.X_OK), "Bundle MacOS executable missing or not +x"
-    assert icns_path.is_file() and icns_path.stat().st_size > 10_000, "AppIcon.icns missing or invalid"
-    with plist_path.open("rb") as fp:
-        plist_data = plistlib.load(fp)
-    assert plist_data["CFBundleExecutable"] == "AcademicPDFCleaner"
-    doc_types = plist_data.get("CFBundleDocumentTypes", [])
-    assert any("com.adobe.pdf" in dt.get("LSItemContentTypes", []) for dt in doc_types), "PDF drop type missing"
+    # The bundle is built locally by install_mac.sh (and git-ignored): check it wherever it was installed.
+    app_bundle = _find_app_bundle()
+    if app_bundle is None:
+        print("   (no AcademicPDFCleaner.app installed on this machine - bundle checks skipped)")
+    else:
+        exe_path = app_bundle / "Contents" / "MacOS" / "AcademicPDFCleaner"
+        icns_path = app_bundle / "Contents" / "Resources" / "AppIcon.icns"
+        plist_path = app_bundle / "Contents" / "Info.plist"
+        assert exe_path.is_file() and os.access(exe_path, os.X_OK), "Bundle MacOS executable missing or not +x"
+        assert icns_path.is_file() and icns_path.stat().st_size > 10_000, "AppIcon.icns missing or invalid"
+        with plist_path.open("rb") as fp:
+            plist_data = plistlib.load(fp)
+        assert plist_data["CFBundleExecutable"] == "AcademicPDFCleaner"
+        doc_types = plist_data.get("CFBundleDocumentTypes", [])
+        assert any("com.adobe.pdf" in dt.get("LSItemContentTypes", []) for dt in doc_types), "PDF drop type missing"
 
     # Verify port selection fallback when preferred port is occupied
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy_sock:
@@ -1063,14 +1081,16 @@ def run_smoke_tests() -> None:
         assert s_tr.suppress_bleed_and_marks is True, f"Should detect bleed-through/watermark: {diag_tr['analysis']}"
         assert s_tr.recover_faded_ink is True, f"Should detect faded low-toner ink: {diag_tr['analysis']}"
         assert s_tr.gentle_despeckle is True, f"Should detect photocopy dust specks: {diag_tr['analysis']}"
-        assert s_tr.output_mode == "hybrid", f"Should detect grayscale photo block: {diag_tr['analysis']}"
+        assert s_tr.quality_mode == "print_ready", f"Print-Ready must be the default: {diag_tr['analysis']}"
         assert "tur" in s_tr.ocr_languages, f"Should detect Turkish language: {s_tr.ocr_languages}"
 
         s_tr.dpi = 200
         res_tr = process_pdf(in_tr, out_tr, s_tr, work_dir)
         print(f"Turkish Result: badges={res_tr.summary_badges}, health={res_tr.health_report}")
         assert res_tr.output_pages == 2
-        assert res_tr.page_kinds.get("grayscale", 0) >= 1, f"Hybrid photo not preserved: {res_tr.page_kinds}"
+        assert res_tr.page_kinds.get("photo_gray", 0) + res_tr.page_kinds.get("graphic_gray", 0) >= 1, (
+            f"Photo page not preserved as grayscale: {res_tr.page_kinds}"
+        )
         assert "overall_score" in res_tr.health_report and res_tr.health_report["checked_pages"] == 2
 
         doc_tr = pymupdf.open(str(out_tr))
@@ -1175,18 +1195,20 @@ def run_smoke_tests() -> None:
         assert an_op["adjacent_article_pages"][0]["position"] == "leading"
         assert 2 in s_op.excluded_pages and 1 not in s_op.excluded_pages, f"Bad default exclusion {s_op.excluded_pages}"
         assert s_op.remove_adjacent_orphan_pages is True
-        assert s_op.padding_mm == 4.0, f"Default tight margin must be 4.0 mm, got {s_op.padding_mm}"
+        assert s_op.margin_style == "book", f"Default margin style must be Print-Ready Book, got {s_op.margin_style}"
         assert s_op.ocr_languages == ["tur"], f"Strict script guard: expected ['tur'], got {s_op.ocr_languages}"
         assert any("Adjacent Article" in b for b in an_op["summary_badges"])
         assert s_op.keep_page1_color is False, "Yellowed paper was mistaken for a color cover"
         assert an_op["photo_pages_in_sample"] == 0, "Yellowed paper / gutter stripe classified as photo"
 
         s_op.export_markdown = True
+        s_op.quality_mode = "compact_1bit"  # this scenario guards the 1-bit path (yellowed paper must binarize clean)
+        s_op.margin_style, s_op.padding_mm = "custom", 4.0  # and the tight 4 mm crop geometry
         res_op = process_pdf(in_op, out_op, s_op, work_dir)
         print(f"Offprint Result: pages={res_op.output_pages}, toc_source={res_op.toc_source}, badges={res_op.summary_badges}")
         assert res_op.output_pages == 5, f"Expected 6 - 1 orphan = 5 pages, got {res_op.output_pages}"
         assert res_op.toc_source == "tier2_heading_detector", f"Issue-cover TOC must fall through to Tier-2: {res_op.toc_source}"
-        assert res_op.page_kinds.get("color", 0) == 0 and res_op.page_kinds.get("grayscale", 0) == 0, (
+        assert res_op.page_kinds.get("color", 0) == 0 and res_op.page_kinds.get("text_gray", 0) == 0, (
             f"Yellowed text pages must be 1-bit: {res_op.page_kinds}"
         )
 

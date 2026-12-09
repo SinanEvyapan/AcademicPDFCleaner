@@ -507,6 +507,30 @@ def _normalize_toc_hierarchy(raw_entries: List[Tuple[int, str, int]], max_pages:
     return cleaned
 
 
+_LEADER_CUT_RE = re.compile(r"\s*(?:[\.·…_]{3,}|(?:\.\s){3,}|-{4,})")
+_LEADER_NOISE_CHARS = set("ceouns0il1.,:;'\"`~-_")
+
+
+def _strip_leader_noise(title: str) -> str:
+    """Remove dotted-leader residue from a printed-TOC title.
+
+    OCR reads a row of leader dots as dots ('.....'), or as a run of look-alike letters ('cece cee 0000').
+    Cut at the first real dot run; then drop a trailing run of three or more noise-looking tokens.
+    """
+    title = _LEADER_CUT_RE.split(title, maxsplit=1)[0].strip()
+    tokens = title.split()
+    end = len(tokens)
+    while end > 0:
+        tok = tokens[end - 1]
+        if set(tok.lower()) <= _LEADER_NOISE_CHARS and (len(tok) <= 3 or len(set(tok.lower())) <= 6):
+            end -= 1
+        else:
+            break
+    if len(tokens) - end >= 3:
+        title = " ".join(tokens[:end])
+    return title.strip()
+
+
 def _parse_tier1_printed_toc(
     doc: pymupdf.Document,
     label_to_page: Dict[str, int],
@@ -589,7 +613,7 @@ def _parse_tier1_printed_toc(
             m = _TOC_ENTRY_LINE_RE.match(line.strip())
             if not m:
                 continue
-            raw_title = re.sub(r"[\.·…_]{2,}\s*$", "", m.group("title")).strip()
+            raw_title = _strip_leader_noise(re.sub(r"[\.·…_]{2,}\s*$", "", m.group("title")).strip())
             page_tok = m.group("page").strip()
             if len(raw_title) < 2 or raw_title.isdigit():
                 continue

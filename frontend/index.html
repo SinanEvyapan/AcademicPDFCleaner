@@ -134,7 +134,7 @@
                 </label>
                 <label class="toggle-row">
                   <input type="checkbox" id="ctrlRemoveDbCover" checked>
-                  <span>Auto-Remove Database Cover (JSTOR/ProQuest)</span>
+                  <span>Drop Archive Splash Pages (JSTOR · ProQuest · Google Books · Internet Archive)</span>
                 </label>
                 <label class="toggle-row">
                   <input type="checkbox" id="ctrlRemoveOrphans" checked>
@@ -165,8 +165,16 @@
                   <span>Margin-Note-Safe Centering</span>
                 </label>
                 <div class="field-row">
-                  <label for="ctrlPaddingMm">Tight Content Margin (mm): <strong id="valPaddingMm">4.0</strong></label>
-                  <input type="range" id="ctrlPaddingMm" min="2" max="15" step="0.5" value="4">
+                  <label for="ctrlMarginStyle">Margin Style</label>
+                  <select id="ctrlMarginStyle">
+                    <option value="book" selected>Book — print-ready (15 mm, 17.5 mm bottom)</option>
+                    <option value="compact">Compact — screen / tablet (6 mm)</option>
+                    <option value="custom">Custom (slider below)</option>
+                  </select>
+                </div>
+                <div class="field-row" id="customMarginRow">
+                  <label for="ctrlPaddingMm">Custom Margin (mm): <strong id="valPaddingMm">6.0</strong></label>
+                  <input type="range" id="ctrlPaddingMm" min="2" max="25" step="0.5" value="6">
                 </div>
               </div>
 
@@ -223,15 +231,14 @@
               <div class="control-group">
                 <h4>Tone, OCR &amp; Output Optimization</h4>
                 <div class="field-row">
-                  <label for="ctrlOutputMode">Output Encoding Mode</label>
-                  <select id="ctrlOutputMode">
-                    <option value="hybrid" selected>Hybrid (Auto Photo/Color + 1-Bit Text)</option>
-                    <option value="bilevel">1-Bit Lossless Bilevel (Smallest)</option>
-                    <option value="grayscale">Clean High-Contrast Grayscale</option>
+                  <label for="ctrlQualityMode">Quality Mode</label>
+                  <select id="ctrlQualityMode">
+                    <option value="print_ready" selected>Print-Ready (Matbaa) — smooth 8-bit grayscale, lossless</option>
+                    <option value="compact_1bit">Compact 1-Bit — smallest file, lossless JBIG2</option>
                   </select>
                 </div>
                 <div class="field-row">
-                  <label for="ctrlThreshold">Bilevel Threshold: <strong id="valThreshold">185</strong></label>
+                  <label for="ctrlThreshold">1-Bit Threshold (Compact only): <strong id="valThreshold">185</strong></label>
                   <input type="range" id="ctrlThreshold" min="140" max="220" step="5" value="185">
                 </div>
                 <div class="field-row">
@@ -250,6 +257,10 @@
                     <label class="lang-chip"><input type="checkbox" value="deu" class="ctrl-lang"><span>DEU</span></label>
                   </div>
                 </div>
+                <label class="toggle-row">
+                  <input type="checkbox" id="ctrlAutoSecondaryLang" checked>
+                  <span>Auto Secondary Language (add eng / fra / deu / tur when quoted)</span>
+                </label>
                 <label class="toggle-row">
                   <input type="checkbox" id="ctrlLinearize" checked>
                   <span>Fast Web View Linearize (<code>qpdf --linearize</code>)</span>

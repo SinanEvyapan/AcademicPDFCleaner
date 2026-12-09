@@ -30,6 +30,18 @@ from backend.navigation import (
     remap_existing_toc,
 )
 from backend.profiles import CleaningSettings, PageLabelRule
+from backend.geometry import estimate_skew_precise, fit_curvature_polynomial, looks_rotated_quarter_turn
+from backend.pageclass import classify_page_content
+from backend.render import add_indexed_image_xref, compact_soft_ink, print_tone_curve, save_indexed_gray_png
+from backend.typography import (
+    baseline_marks,
+    build_typography_map,
+    glyph_height,
+    hanging_column_labels,
+    open_whitespace_distance,
+    protect_neighbours,
+    stripe_is_physical,
+)
 
 HOMEBREW_PATHS = ["/opt/homebrew/bin", "/usr/local/bin"]
 
@@ -212,66 +224,116 @@ def render_thumbnail_png(pdf_path: Path, page_num_1based: int, max_width: int = 
 # ---------------------------------------------------------------------------
 
 
-def detect_database_cover(doc: pymupdf.Document, quick_ocr_fn: Optional[Callable[[np.ndarray], str]] = None) -> Dict[str, Any]:
-    """Detect JSTOR / ProQuest / Archive.org boilerplate terms-and-conditions cover on page 1."""
-    if len(doc) < 2:
-        return {"detected": False, "provider": None, "page": None}
-
-    p1 = doc[0]
-    txt = p1.get_text("text").strip()
-    if len(txt) < 30 and quick_ocr_fn is not None:
-        pix = p1.get_pixmap(dpi=120, colorspace=pymupdf.csGRAY, alpha=False)
-        gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width).copy()
-        txt = quick_ocr_fn(gray)
-
-    low = txt.lower()
-    if not low:
-        return {"detected": False, "provider": None, "page": None}
-
-    # Guard: if page 1 contains an Abstract + dense >320 words of real article prose, keep it
+def _classify_splash_text(text: str) -> Optional[str]:
+    """Name the digitisation provider whose boilerplate `text` is, or None for real content."""
+    low = text.lower()
+    if not low.strip():
+        return None
+    # A page with an Abstract and a lot of real prose is article content, never a splash page
     word_count = len(re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĞğİıŞş]{2,}", low))
-    has_real_abstract = bool(re.search(r"\b(?:abstract|özet|résumé|zusammenfassung)\b", low)) and word_count > 260
+    if re.search(r"\b(?:abstract|özet|résumé|zusammenfassung)\b", low) and word_count > 260:
+        return None
 
-    provider: Optional[str] = None
-    if not has_real_abstract:
-        if "jstor" in low and any(
-            kw in low
-            for kw in (
-                "downloaded from",
-                "terms and conditions",
-                "your use of the jstor",
-                "jstor.org",
-                "collaborating with jstor",
-                "all use subject to",
-            )
-        ):
-            provider = "JSTOR"
-        elif "proquest" in low and any(
-            kw in low
-            for kw in (
-                "downloaded",
-                "reproduced with permission",
-                "further reproduction",
-                "copyright",
-                "umi",
-                "proquest.com",
-            )
-        ):
-            provider = "ProQuest"
-        elif ("internet archive" in low or "archive.org" in low) and any(
-            kw in low for kw in ("digitized by", "google", "internet archive", "funding", "public domain", "book contributor")
-        ):
-            provider = "Archive.org"
-        elif "project muse" in low and ("access provided by" in low or "muse.jhu.edu" in low):
-            provider = "Project MUSE"
-        elif "hathitrust" in low and ("hathitrust.org" in low or "generated on" in low):
-            provider = "HathiTrust"
+    def has(*needles: str) -> bool:
+        return any(n in low for n in needles)
 
+    # Title and copyright pages are the book's own content, even when they mention a digitiser.  Only an
+    # unmistakable boilerplate phrase overrides the publisher-page markers.
+    strong = has(
+        "digitized by the internet archive", "digital copy of a book that was preserved for generations",
+        "this content downloaded", "your use of the jstor archive", "terms and conditions of use",
+        "reproduced with permission of the copyright owner", "access provided by", "generated on 20", "digitized by google",
+    )
+    publisher_page = has(
+        "all rights reserved", "isbn", "library of congress", "first published", "printed in", "first edition",
+        "cataloguing", "cataloging", "© ", "(c) 19", "(c) 20", "tüm hakları", "baskı", "yayınevi",
+    )
+    if publisher_page and not strong:
+        return None
+
+    if "jstor" in low and has(
+        "downloaded from", "terms and conditions", "your use of the jstor", "jstor.org",
+        "collaborating with jstor", "all use subject to",
+    ):
+        return "JSTOR"
+    if "proquest" in low and has(
+        "downloaded", "reproduced with permission", "further reproduction", "copyright", "umi", "proquest.com",
+    ):
+        return "ProQuest"
+    if has(
+        "digital copy of a book that was preserved for generations", "google book search",
+        "books.google.com", "digitized by google", "we also ask that you",
+    ) and has("google"):
+        return "Google Books"
+    if has("internet archive", "archive.org") and has(
+        "digitized by", "google", "internet archive", "funding", "public domain", "book contributor",
+        "/details/", "borrow", "contributor", "uploaded by",
+    ):
+        return "Archive.org"
+    if "project muse" in low and has("access provided by", "muse.jhu.edu"):
+        return "Project MUSE"
+    if "hathitrust" in low and has("hathitrust.org", "generated on", "digitized by"):
+        return "HathiTrust"
+    return None
+
+
+def detect_splash_pages(
+    doc: pymupdf.Document, quick_ocr_fn: Optional[Callable[[np.ndarray], str]] = None
+) -> Dict[str, Any]:
+    """Find digitisation splash pages (JSTOR, ProQuest, Google Books, Internet Archive, HathiTrust, MUSE).
+
+    Checked: the front-matter pages 1-6 (the sheet often follows a cover, bookplate or half-title) and the
+    last two pages.  Text-layer pages are read directly; image-only pages are OCR-probed at 120 DPI in
+    parallel, but beyond page 1 only when they are sparse (a splash sheet is mostly white, prose is not).
+    Title and copyright pages are never flagged (see _classify_splash_text).  `detected/provider/page` keep
+    describing page 1 for older callers; `pages` lists every splash page (1-based).
+    """
+    n = len(doc)
+    empty = {"detected": False, "provider": None, "page": None, "pages": [], "providers": {}}
+    if n < 2:
+        return empty
+
+    front = list(range(1, min(n, 6) + 1)) if n >= 4 else [1]
+    back = [pg for pg in (n - 1, n) if pg > 6 or (n >= 4 and pg > max(front))]
+    candidates = sorted(set(front + back))
+    texts: Dict[int, str] = {}
+    ocr_jobs: Dict[int, np.ndarray] = {}
+    for pg in candidates:
+        page = doc[pg - 1]
+        txt = page.get_text("text").strip()
+        if len(txt) < 30 and quick_ocr_fn is not None:
+            pix = page.get_pixmap(dpi=120, colorspace=pymupdf.csGRAY, alpha=False)
+            gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width).copy()
+            dark = float(np.mean(gray < 140))
+            if pg == 1 or 0.0004 <= dark <= 0.05:  # a splash sheet is sparse; prose / plates / blanks are not
+                ocr_jobs[pg] = gray
+        texts[pg] = txt
+    if ocr_jobs and quick_ocr_fn is not None:
+        with ThreadPoolExecutor(max_workers=min(len(ocr_jobs), 4)) as pool:
+            for pg, out in zip(ocr_jobs, pool.map(quick_ocr_fn, ocr_jobs.values())):
+                texts[pg] = out
+
+    providers: Dict[int, str] = {}
+    for pg in candidates:
+        prov = _classify_splash_text(texts.get(pg, ""))
+        if prov:
+            providers[pg] = prov
+    pages = sorted(providers)
+    if len(pages) >= n:  # never drop the whole document
+        pages = pages[:-1]
+        providers.pop(max(providers), None)
     return {
-        "detected": provider is not None,
-        "provider": provider,
-        "page": 1 if provider else None,
+        "detected": 1 in providers,
+        "provider": providers.get(1),
+        "page": 1 if 1 in providers else None,
+        "pages": pages,
+        "providers": {str(k): v for k, v in providers.items()},
     }
+
+
+def detect_database_cover(doc: pymupdf.Document, quick_ocr_fn: Optional[Callable[[np.ndarray], str]] = None) -> Dict[str, Any]:
+    """Splash-page detection (see detect_splash_pages); `detected` still refers to page 1 only."""
+    return detect_splash_pages(doc, quick_ocr_fn)
 
 
 def detect_born_digital(doc: pymupdf.Document, skip_page1: bool = False) -> bool:
@@ -398,6 +460,8 @@ def _tsv_word_score(gray_crop: np.ndarray, tess_bin: str, env: Dict[str, str], l
                 alpha = sum(1 for c in word if c.isalpha())
                 if conf >= 48.0 and alpha >= 3:
                     score += conf * min(3, alpha - 1)
+                elif conf >= 70.0 and sum(1 for c in word if c.isdigit()) >= 3:
+                    score += conf * 1.5  # figures read cleanly only when upright (tables are mostly numbers)
         return score
     except Exception:
         return 0.0
@@ -480,11 +544,19 @@ def detect_page_orientation_cw(gray: np.ndarray) -> int:
     ch, cw = core.shape
     sub = core[: min(ch, 750), : min(cw, 750)]
 
-    if var_v > var_h * 2.2:
-        # Text lines run vertically -> compare 90 vs 270 CW
-        s90 = _tsv_word_score(rotate_orthogonal_cw(sub, 90), tess_bin, env, probe_langs)
-        s270 = _tsv_word_score(rotate_orthogonal_cw(sub, 270), tess_bin, env, probe_langs)
-        if max(s90, s270) >= 140.0:
+    if var_v > var_h * 2.2 or looks_rotated_quarter_turn(norm_probe):
+        # Text lines run vertically (sideways page, rotated table) -> compare 90 vs 270 CW.  Read from the
+        # full-resolution page: a faint table's 16 px glyphs at probe size are too small to recognise.
+        fh, fw = gray.shape
+        fcore = gray[int(fh * 0.10) : int(fh * 0.90), int(fw * 0.10) : int(fw * 0.90)]
+        crops = []
+        for fy, fx in ((0.0, 0.0), (0.5, 0.5), (1.0, 1.0)):  # three windows: a table's words are not at one corner
+            y0 = int(max(0, (fcore.shape[0] - 1000) * fy))
+            x0 = int(max(0, (fcore.shape[1] - 1000) * fx))
+            crops.append(_normalize_background(fcore[y0 : y0 + 1000, x0 : x0 + 1000], strength="standard"))
+        s90 = sum(_tsv_word_score(rotate_orthogonal_cw(c, 90), tess_bin, env, probe_langs) for c in crops)
+        s270 = sum(_tsv_word_score(rotate_orthogonal_cw(c, 270), tess_bin, env, probe_langs) for c in crops)
+        if max(s90, s270) >= 90.0 and max(s90, s270) >= 1.4 * min(s90, s270):
             return 90 if s90 >= s270 else 270
         return osd_rot or 0
 
@@ -691,28 +763,35 @@ def detect_and_dewarp_spine(
     dpi: int,
     apply_dewarp: bool = True,
 ) -> Tuple[np.ndarray, Optional[np.ndarray], bool]:
-    """Detect curved horizontal text baselines near spine margins and straighten vertically."""
+    """Detect curved horizontal text baselines (book-spine droop) and straighten them with a smooth polynomial.
+
+    Measured on a ~150 DPI copy.  Returns the page UNCHANGED (same array) unless the baseline bow exceeds a safe
+    threshold, so flat pages are never touched.
+    """
     h, w = norm_gray.shape
-    scale = dpi / 300.0
-    ink = (norm_gray < 185).astype(np.uint8)
+    f = max(1.0, dpi / 150.0)
+    sw, sh = int(round(w / f)), int(round(h / f))
+    small = cv2.resize(norm_gray, (sw, sh), interpolation=cv2.INTER_AREA) if f > 1.0 else norm_gray
+    ink = (small < 185).astype(np.uint8)
+    scale = 0.5
 
     # Connect characters horizontally into text lines
-    kw = max(15, int(round(32 * scale)) | 1)
+    kw = max(33, int(round(72 * scale)) | 1)  # bridges loosely justified word gaps (~6 mm at 150 DPI)
     kh = max(3, int(round(3 * scale)) | 1)
     lines_bin = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kw, kh)))
 
     num_l, labels, stats, _ = cv2.connectedComponentsWithStats(lines_bin, connectivity=8)
-    min_line_w = int(w * 0.30)
-    max_line_h = max(14, int(h * 0.045))
+    min_line_w = int(sw * 0.30)
+    max_line_h = max(8, int(sh * 0.045))
 
     n_slices = 16
-    x_edges = np.linspace(int(w * 0.08), int(w * 0.92), n_slices + 1, dtype=int)
+    x_edges = np.linspace(int(sw * 0.08), int(sw * 0.92), n_slices + 1, dtype=int)
     x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
 
     line_profiles: List[np.ndarray] = []
     for lbl in range(1, num_l):
         bx, by, bw, bh, area = stats[lbl]
-        if bw < min_line_w or bh > max_line_h or by < int(h * 0.06) or (by + bh) > int(h * 0.94):
+        if bw < min_line_w or bh > max_line_h or by < int(sh * 0.06) or (by + bh) > int(sh * 0.94):
             continue
 
         ys_slice = np.full(n_slices, np.nan, dtype=np.float32)
@@ -723,7 +802,7 @@ def detect_and_dewarp_spine(
                 continue
             sub = (labels[by : by + bh, sx0:sx1] == lbl) & (ink[by : by + bh, sx0:sx1] > 0)
             ys_rel, _ = np.where(sub)
-            if ys_rel.size >= 6:
+            if ys_rel.size >= 4:
                 ys_slice[s_idx] = float(by + np.median(ys_rel))
                 valid_s += 1
 
@@ -740,26 +819,33 @@ def detect_and_dewarp_spine(
         return norm_gray, rgb, False
 
     stacked = np.vstack(line_profiles)
-    valid_counts = np.sum(~np.isnan(stacked), axis=0)
-    curve = np.zeros(n_slices, dtype=np.float32)
+    valid_counts = np.sum(~np.isnan(stacked), axis=0).astype(np.float64)
+    curve = np.zeros(n_slices, dtype=np.float64)
     for s_idx in range(n_slices):
         if valid_counts[s_idx] >= 3:
-            col_vals = stacked[:, s_idx]
-            curve[s_idx] = float(np.nanmedian(col_vals))
+            curve[s_idx] = float(np.nanmedian(stacked[:, s_idx]))
+        else:
+            valid_counts[s_idx] = 0.0
 
-    # Smooth curve across slices
-    curve_smooth = cv2.GaussianBlur(curve.reshape(1, -1), (1, 5), 1.0).ravel()
-    curve_smooth -= float(np.median(curve_smooth))
-    ptp = float(curve_smooth.max() - curve_smooth.min())
+    poly = fit_curvature_polynomial(x_centers.astype(np.float64), curve, valid_counts, degree=3)
+    if poly is None:
+        return norm_gray, rgb, False
+    xs_eval = np.linspace(x_centers[0], x_centers[-1], 64)
+    shape = poly(xs_eval)
+    shape = shape - float(np.median(shape))
+    ptp_small = float(shape.max() - shape.min())
+    rms_misfit = float(np.sqrt(np.average((poly(x_centers) - curve) ** 2, weights=np.maximum(valid_counts, 1e-6))))
 
+    # Safe threshold: a real bow is both large (>= 0.42% of the page height) and smooth (poly explains it)
     min_curve_px = max(6.5, 0.0042 * h)
-    has_curvature = ptp >= min_curve_px
+    has_curvature = (ptp_small * f >= min_curve_px) and (rms_misfit <= 0.35 * ptp_small)
     if not has_curvature or not apply_dewarp:
         return norm_gray, rgb, has_curvature
 
-    # Interpolate smooth vertical shift dy(x) across full width
+    # Vertical shift dy(x) (full-resolution px), constant outside the measured span
     full_x = np.arange(w, dtype=np.float32)
-    dy_x = np.interp(full_x, x_centers.astype(np.float32), curve_smooth).astype(np.float32)
+    dy_small = poly(np.clip(full_x / f, x_centers[0], x_centers[-1])) - float(np.median(poly(xs_eval)))
+    dy_x = (dy_small * f).astype(np.float32)
 
     grid_x = np.broadcast_to(full_x[None, :], (h, w)).astype(np.float32)
     base_y = np.arange(h, dtype=np.float32)[:, None]
@@ -792,6 +878,16 @@ def detect_and_dewarp_spine(
 # ---------------------------------------------------------------------------
 
 
+def _has_paper_reference(gray: np.ndarray) -> bool:
+    """True when the page shows white-ish paper (85th percentile of its inner area >= 165).
+
+    A full-bleed photographic cover / plate has none: there is no paper to flatten or to tell a scanner border from.
+    """
+    h, w = gray.shape
+    interior = gray[int(h * 0.15) : int(h * 0.85), int(w * 0.18) : int(w * 0.82)]
+    return not interior.size or float(np.percentile(interior, 85)) >= 165.0
+
+
 def _neutralize_edge_stripes_and_borders(
     gray: np.ndarray,
     rgb: Optional[np.ndarray],
@@ -809,6 +905,10 @@ def _neutralize_edge_stripes_and_borders(
 
     interior = gray[int(h * 0.15) : int(h * 0.85), int(w * 0.18) : int(w * 0.82)]
     paper_level = float(np.percentile(interior, 85)) if interior.size else 235.0
+    if not _has_paper_reference(gray):
+        # No paper-white reference at all: a full-bleed photograph (cover, plate) or a uniformly dark scan.  Its own
+        # dark areas would read as 'scanner border' / 'stripe' and be erased, so nothing is peeled off.
+        return out_gray, out_rgb
     dark_thresh = min(148.0, paper_level * 0.70)
 
     mid_y0, mid_y1 = int(h * 0.10), int(h * 0.90)
@@ -872,16 +972,18 @@ def _neutralize_edge_stripes_and_borders(
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(vert_stripes, connectivity=8)
     edge_band = int(w * 0.15)
-    min_stripe_h = int(h * 0.30)
-    min_stripe_w = max(6, int(7 * scale))
 
     for lbl in range(1, num_labels):
         x, y, bw, bh, area = stats[lbl]
         in_left = (x + bw) <= edge_band
         in_right = x >= (w - edge_band)
-        touches_edge = x <= int(w * 0.02) or (x + bw) >= int(w * 0.98)
-        if (in_left or in_right) and bh >= min_stripe_h and (bw >= min_stripe_w or touches_edge):
-            if (area / max(1, bw * bh)) >= 0.35:
+        if not (in_left or in_right) or bh < 0.12 * h:
+            continue
+        # Strict criteria: boundary-attached, or a continuous tall (>35% page) thick uniform band.
+        # Character-sized blobs, hanging numbers and ruled table borders can never qualify.
+        ink_rows = (labels[y : y + bh, x : x + bw] == lbl).any(axis=1)
+        if stripe_is_physical((int(x), int(y), int(bw), int(bh), int(area)), w, h, dpi, ink_rows):
+            if True:
                 comp_mask = (labels == lbl).astype(np.uint8) * 255
                 dil_k = cv2.getStructuringElement(
                     cv2.MORPH_RECT, (max(5, int(7 * scale)), max(5, int(7 * scale)))
@@ -896,7 +998,11 @@ def _neutralize_edge_stripes_and_borders(
     min_hbar_w = int(w * 0.35)
     for lbl in range(1, num_h):
         x, y, bw, bh, _ = stats_h[lbl]
-        if ((y + bh) <= top_band or y >= (h - top_band)) and bw >= min_hbar_w and bh >= max(5, int(6 * scale)):
+        in_band = (y + bh) <= top_band or y >= (h - top_band)
+        # A printed header/footer rule is typography: erase only bars fused with the image edge or shadow-thick
+        fused_with_edge = y <= int(h * 0.025) or (y + bh) >= int(h * 0.975)
+        thick_shadow = bh >= max(12, int(25 * scale))
+        if in_band and bw >= min_hbar_w and bh >= max(5, int(6 * scale)) and (fused_with_edge or thick_shadow):
             comp_mask = (labels_h == lbl).astype(np.uint8) * 255
             dil_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(5 * scale)), max(5, int(7 * scale))))
             mask = cv2.bitwise_or(mask, cv2.dilate(comp_mask, dil_k))
@@ -1048,6 +1154,28 @@ def _color_chroma_mask(rgb_small: np.ndarray) -> np.ndarray:
     return ((dist >= min_dist) & (L > 35.0) & (L < 250.0)).astype(np.uint8)
 
 
+def _photo_content_bbox(norm_gray: np.ndarray, dpi: int) -> Optional[Tuple[int, int, int, int]]:
+    """Bounding box of everything that is not paper on a photographic page (full-bleed covers, plates).
+
+    The ink-based content box works on the background-normalised page, which flattens a broad dark or mid-gray
+    photograph into 'background' - a full-bleed cover then measured only part of itself and was cropped.  Here
+    every non-paper pixel counts (speckle removed by an opening, the outer 0.4 % frame ignored).
+    """
+    h, w = norm_gray.shape
+    non_paper = (norm_gray < 232).astype(np.uint8)
+    k = max(3, int(round(7 * dpi / 300.0)) | 1)
+    non_paper = cv2.morphologyEx(non_paper, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
+    frame = max(2, int(round(min(h, w) * 0.004)))
+    non_paper[:frame, :] = 0
+    non_paper[-frame:, :] = 0
+    non_paper[:, :frame] = 0
+    non_paper[:, -frame:] = 0
+    ys, xs = np.where(non_paper > 0)
+    if xs.size == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
 def _compute_photo_region_mask(norm_gray: np.ndarray, dpi: int) -> np.ndarray:
     """Build binary mask (255 = contiguous photo/halftone block) so text filters skip photos."""
     h, w = norm_gray.shape
@@ -1147,69 +1275,13 @@ def suppress_bleed_watermarks_underlines(
 
 
 def _estimate_skew_angle(gray: np.ndarray, max_angle: float) -> float:
-    """Estimate skew angle in degrees via coarse-to-fine horizontal projection variance."""
-    if max_angle <= 0.05:
-        return 0.0
-
-    h, w = gray.shape
-    my, mx = int(h * 0.08), int(w * 0.08)
-    roi = gray[my : h - my, mx : w - mx]
-    if roi.size == 0:
-        return 0.0
-
-    target_w = 780
-    if roi.shape[1] > target_w:
-        sc = target_w / roi.shape[1]
-        small = cv2.resize(roi, (target_w, max(64, int(roi.shape[0] * sc))), interpolation=cv2.INTER_AREA)
-    else:
-        small = roi
-
-    thresh_val = min(195.0, float(np.percentile(small, 85)) - 28.0)
-    binary = (small < thresh_val).astype(np.uint8) * 255
-    ink_ratio = float(np.count_nonzero(binary)) / max(1, binary.size)
-    if ink_ratio < 0.0015 or ink_ratio > 0.65:
-        return 0.0
-
-    sh, sw = binary.shape
-    center = (sw / 2.0, sh / 2.0)
-
-    def score_angle(ang: float) -> float:
-        if abs(ang) < 1e-4:
-            rot = binary
-        else:
-            mat = cv2.getRotationMatrix2D(center, ang, 1.0)
-            rot = cv2.warpAffine(binary, mat, (sw, sh), flags=cv2.INTER_NEAREST, borderValue=0)
-        row_sums = rot.sum(axis=1, dtype=np.float32)
-        diffs = np.diff(row_sums)
-        return float(np.var(row_sums) + 0.5 * np.mean(diffs * diffs))
-
-    base_score = score_angle(0.0)
-    coarse_angles = np.arange(-max_angle, max_angle + 0.01, 0.5)
-    best_ang = 0.0
-    best_score = base_score
-
-    for ang in coarse_angles:
-        sc = score_angle(float(ang))
-        if sc > best_score:
-            best_score = sc
-            best_ang = float(ang)
-
-    fine_start = max(-max_angle, best_ang - 0.5)
-    fine_end = min(max_angle, best_ang + 0.5)
-    for ang in np.arange(fine_start, fine_end + 0.01, 0.1):
-        sc = score_angle(float(ang))
-        if sc > best_score:
-            best_score = sc
-            best_ang = float(ang)
-
-    if abs(best_ang) < 0.15 or best_score < base_score * 1.015:
-        return 0.0
-    return round(float(best_ang), 2)
+    """Skew in degrees (rotation to apply), ~0.05 degree resolution: text projection + rule verification."""
+    return estimate_skew_precise(gray, max_angle)
 
 
 def _rotate_image(img: np.ndarray, angle_deg: float) -> np.ndarray:
     """Rotate grayscale or RGB image cleanly with white border fill."""
-    if abs(angle_deg) < 0.12:
+    if abs(angle_deg) < 0.03:
         return img
     h, w = img.shape[:2]
     center = (w / 2.0, h / 2.0)
@@ -1444,6 +1516,26 @@ def _clean_page_gutters(gray: np.ndarray, dpi: int, threshold: int) -> np.ndarra
     if not outside.any():
         return gray
 
+    # Typography guard: a glyph standing on an active text baseline inside the page "hull" (the column plus its
+    # hanging-indent gutter on the left and a hyphen/italic overhang on the right) is printed text, never
+    # noise: hanging note numbers 1.-999., TOC chapter numbers, list markers, flush-left first letters.
+    # Only strokes OUTSIDE the hull (pen ticks / chevrons right of a justified edge, specks) stay removable.
+    tmap = build_typography_map(stats, cents, h, w, dpi)
+    if tmap.has_text:
+        gh = tmap.glyph_h
+        seeds = tmap.aligned.copy()
+        if left is not None:
+            seeds |= hanging_column_labels(tmap, stats, left, cents=cents)
+        prot = protect_neighbours(seeds, labels, stats, gh)  # a hanging '2.' keeps its period too
+        hull_ok = np.ones(n_lbl, dtype=bool)
+        if left is not None:
+            hull_ok &= x_start >= left - max(12.0 * gh, 0.10 * w)
+        if right is not None:
+            hull_ok &= x_start <= right + 0.6 * gh
+        outside &= ~(prot & hull_ok)
+        if not outside.any():
+            return gray
+
     # Keep genuine rows of text that fall outside the column (page numbers, short captions)
     out_letters = outside & letter
     if out_letters.any():
@@ -1578,29 +1670,22 @@ def _gentle_despeckle(gray: np.ndarray, dpi: int, threshold: int) -> np.ndarray:
     glyph_mask = (is_glyph_lbl[labels].astype(np.uint8)) * 255
     keep_labels |= _stem_dot_labels(stats, labels, np.where(is_speck_lbl)[0], scale)
 
-    # Protect generous halo around character bodies so Turkish/French/German diacritics & decimals stay 100% safe
-    prot_rx = max(9, int(round(18 * scale)) | 1)
-    prot_ry = max(13, int(round(28 * scale)) | 1)
-    protected = cv2.dilate(glyph_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (prot_rx, prot_ry)))
-
-    tight_r = max(9, int(round(16 * scale)) | 1)
-    tight_protected = cv2.dilate(glyph_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tight_r, tight_r)))
-
+    # Distance gate: dust is removed ONLY in open whitespace, further than 1.5 glyph heights from any real
+    # glyph.  Diacritics, dots, commas, decimal points and cedillas always sit well inside that radius, so
+    # they can never be mistaken for dust, whatever the language or typeface.
+    gh = glyph_height(stats, gray.shape[0], gray.shape[1], dpi) or (20.0 * scale)
+    dist = open_whitespace_distance(glyph_mask)
+    ink_px = ink > 0
+    near_px = ink_px & (dist <= 1.5 * gh)
+    near_count = np.bincount(labels[near_px], minlength=num_labels)
+    removable = is_speck_lbl & (near_count == 0)
+    removable[0] = False
+    for lbl in keep_labels:
+        removable[lbl] = False
+    if not removable.any():
+        return gray
     out = gray.copy()
-    tiny_area = max(2, int(round(2.5 * (scale ** 2))))
-
-    for lbl in candidate_specks:
-        if lbl in keep_labels:
-            continue
-        x, y, bw, bh, area = stats[lbl]
-        sub_labels = labels[y : y + bh, x : x + bw] == lbl
-        if area <= tiny_area:
-            if not np.any(tight_protected[y : y + bh, x : x + bw][sub_labels]):
-                out[y : y + bh, x : x + bw][sub_labels] = 255
-        else:
-            if not np.any(protected[y : y + bh, x : x + bw][sub_labels]):
-                out[y : y + bh, x : x + bw][sub_labels] = 255
-
+    out[removable[labels]] = 255
     return out
 
 
@@ -1641,6 +1726,39 @@ def _gentle_unsharp(cleaned_gray: np.ndarray, dpi: int) -> np.ndarray:
     return cv2.addWeighted(cleaned_gray, 1.15, blurred, -0.15, 0)
 
 
+def _drop_faint_halo_components(bilevel: np.ndarray, sharp: np.ndarray, threshold: int, scale: float) -> np.ndarray:
+    """Erase (in place) tiny isolated ink components that are only barely dark, so ink haloes never become false
+    diacritics ('uygulamasıyla' -> 'üygulamasıyla').  Returns the boolean mask of erased pixels."""
+    erased = np.zeros(bilevel.shape, dtype=bool)
+    ink = (bilevel == 0).astype(np.uint8)
+    n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    if n_lbl > 1:
+        small_area = max(6, int(round(30 * scale * scale)))
+        sums = np.bincount(labels.ravel(), weights=sharp.ravel().astype(np.float64), minlength=n_lbl)
+        areas = stats[:, cv2.CC_STAT_AREA].astype(np.float64)
+        means = sums / np.maximum(areas, 1.0)
+        faint_small = (areas <= small_area) & (means > (threshold - 30))
+        faint_small[0] = False
+        if np.any(faint_small):
+            # Never drop collinear dot runs ('...', leader dots) or '*' footnote markers as haloes
+            small_lbls = np.where(areas <= max(small_area, int(round(60 * scale * scale))))[0]
+            small_lbls = small_lbls[small_lbls > 0]
+            for keep in (
+                _dot_run_labels(stats, centroids, small_lbls, scale)
+                | _footnote_marker_labels(stats, small_lbls, scale)
+                | _stem_dot_labels(stats, labels, small_lbls, scale)
+            ):
+                faint_small[keep] = False
+            # Periods / commas / decimal points rest on a text baseline beside a glyph: real punctuation
+            tmap = build_typography_map(stats, centroids, bilevel.shape[0], bilevel.shape[1], int(round(scale * 300)))
+            faint_small &= ~baseline_marks(tmap, stats, centroids)
+        if np.any(faint_small):
+            erased = faint_small[labels]
+            bilevel[erased] = 255
+
+    return erased
+
+
 def _binarize_clean(sharp: np.ndarray, threshold: int, dpi: int) -> np.ndarray:
     """Gentle 1-bit binarization for 1980s-1990s offset scans.
 
@@ -1662,28 +1780,7 @@ def _binarize_clean(sharp: np.ndarray, threshold: int, dpi: int) -> np.ndarray:
         near_core = cv2.dilate(core, np.ones((3, 3), np.uint8)) > 0
         bilevel[faint & near_core] = 0
 
-    # Halo / false-diacritic suppression: tiny isolated components that are only barely dark
-    ink = (bilevel == 0).astype(np.uint8)
-    n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    if n_lbl > 1:
-        small_area = max(6, int(round(30 * scale * scale)))
-        sums = np.bincount(labels.ravel(), weights=sharp.ravel().astype(np.float64), minlength=n_lbl)
-        areas = stats[:, cv2.CC_STAT_AREA].astype(np.float64)
-        means = sums / np.maximum(areas, 1.0)
-        faint_small = (areas <= small_area) & (means > (threshold - 30))
-        faint_small[0] = False
-        if np.any(faint_small):
-            # Never drop collinear dot runs ('...', leader dots) or '*' footnote markers as haloes
-            small_lbls = np.where(areas <= max(small_area, int(round(60 * scale * scale))))[0]
-            small_lbls = small_lbls[small_lbls > 0]
-            for keep in (
-                _dot_run_labels(stats, centroids, small_lbls, scale)
-                | _footnote_marker_labels(stats, small_lbls, scale)
-                | _stem_dot_labels(stats, labels, small_lbls, scale)
-            ):
-                faint_small[keep] = False
-        if np.any(faint_small):
-            bilevel[faint_small[labels]] = 255
+    _drop_faint_halo_components(bilevel, sharp, threshold, scale)
 
     return bilevel
 
@@ -1726,6 +1823,11 @@ def _mask_outer_margin_noise(
     bws = stats[:, cv2.CC_STAT_WIDTH]
     bhs = stats[:, cv2.CC_STAT_HEIGHT]
     areas = stats[:, cv2.CC_STAT_AREA]
+
+    # Typography on a text baseline (hanging note numbers, flush-left first letters, page numbers) is never
+    # noise, wherever it lies, even outside the content box or touching the scan frame.
+    tmap = build_typography_map(stats, centroids, h, w, dpi)
+    protected = protect_neighbours(tmap.aligned, labels, stats, tmap.glyph_h)
 
     frame = max(2, int(round(min(h, w) * (0.004 if edge_guard else 0.010))))
     touches_frame = (xs <= frame) | (ys <= frame) | (xs + bws >= w - frame) | (ys + bhs >= h - frame)
@@ -1812,8 +1914,11 @@ def _mask_outer_margin_noise(
 
     out = np.full_like(gray, 255)
     out[gy0:gy1, gx0:gx1] = gray[gy0:gy1, gx0:gx1]
+    if protected.any():
+        keep_px = cv2.dilate(protected[labels].astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2) > 0
+        out[keep_px] = gray[keep_px]
     # Inside the box, still drop frame-glued edge stripes (they never carry text)
-    frame_junk = (touches_frame & (areas >= min_glyph_area)) if not edge_guard else np.zeros_like(touches_frame)
+    frame_junk = (touches_frame & (areas >= min_glyph_area) & ~protected) if not edge_guard else np.zeros_like(touches_frame)
     stripe_ids = np.where(edge_stripe | frame_junk)[0]
     stripe_ids = stripe_ids[stripe_ids > 0]
     if stripe_ids.size:
@@ -1824,24 +1929,73 @@ def _mask_outer_margin_noise(
     return out, (gx0, gy0, gx1, gy1)
 
 
+def _text_line_runs(valid_mask: np.ndarray, scale: float) -> List[Tuple[int, int]]:
+    """Vertical extents (y0, y1) of the text lines in a binary page, via the row ink profile."""
+    row_ink = valid_mask.sum(axis=1).astype(np.float64)
+    nz = row_ink[row_ink > 0]
+    if nz.size == 0:
+        return []
+    on = row_ink >= max(2.0, 0.06 * float(np.median(nz)))
+    edges = np.diff(np.concatenate(([0], on.astype(np.int8), [0])))
+    starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
+    runs: List[Tuple[int, int]] = []
+    for y0, y1 in zip(starts, ends):
+        if runs and y0 - runs[-1][1] <= max(1, int(round(2 * scale))):
+            runs[-1] = (runs[-1][0], int(y1))
+        else:
+            runs.append((int(y0), int(y1)))
+    return runs
+
+
+def _header_and_body_tops(valid_mask: np.ndarray, scale: float) -> Tuple[Optional[int], int]:
+    """(header_baseline_row | None, body_top_row) in valid_mask coordinates.
+
+    A running header is a single short line separated from the body by a clearly larger gap than the normal
+    line-to-line gap.  Its baseline is the last row carrying at least half of the line's peak ink.
+    """
+    runs = _text_line_runs(valid_mask, scale)
+    if not runs:
+        return None, 0
+    if len(runs) < 4:
+        return None, runs[0][0]
+    heights = np.array([b - a for a, b in runs], dtype=np.float64)
+    gaps = np.array([runs[i + 1][0] - runs[i][1] for i in range(len(runs) - 1)], dtype=np.float64)
+    med_h = float(np.median(heights))
+    med_gap = float(np.median(gaps[1:])) if gaps.size > 1 else 0.0
+    is_header = (
+        gaps[0] >= max(1.8 * med_gap, 0.9 * med_h)
+        and heights[0] <= 1.8 * med_h
+        and runs[0][0] <= 0.2 * valid_mask.shape[0]
+    )
+    if not is_header:
+        return None, runs[0][0]
+    y0, y1 = runs[0]
+    profile = valid_mask[y0:y1].sum(axis=1).astype(np.float64)
+    base_rows = np.where(profile >= 0.5 * profile.max())[0]
+    return int(y0 + base_rows[-1] + 1), runs[1][0]
+
+
 def _detect_blank_and_measure_bbox(
     cleaned_gray: np.ndarray,
     threshold: int,
     dpi: int,
     margin_note_safe: bool,
     edge_guard: bool = False,
+    graphic: bool = False,
 ) -> Dict[str, Any]:
     """Detect whether a cleaned page is blank and measure content & text-column bounding boxes.
 
     edge_guard (Page 1 / cover): measure all the way to 0.4% of the edge so wide cover lines
     such as 'W.Stölting-Richert' are inside the content box and can never be clipped.
+    graphic (line art / notation / figures): the content box is the union of ALL faint-or-dark foreground
+    up to 0.4% of the edge, and such a page is never blank.
     """
     h, w = cleaned_gray.shape
     scale = dpi / 300.0
-    strict_thresh = min(threshold, 185)
+    strict_thresh = 215 if graphic else min(threshold, 185)
     ink = (cleaned_gray < strict_thresh).astype(np.uint8)
 
-    border_frac = 0.004 if edge_guard else 0.02
+    border_frac = 0.004 if (edge_guard or graphic) else 0.02
     by = max(2, int(h * border_frac))
     bx = max(2, int(w * border_frac))
     inner = ink[by : h - by, bx : w - bx]
@@ -1868,7 +2022,10 @@ def _detect_blank_and_measure_bbox(
     total_real_area = int(areas_l[valid_lbl].sum())
 
     ink_density = total_real_area / float(inner.size)
-    if meaningful_components < 6 or ink_density < 0.00045 or not _has_text_rows(inner, dpi):
+    empty = meaningful_components == 0 if graphic else (
+        meaningful_components < 6 or ink_density < 0.00045 or not _has_text_rows(inner, dpi)
+    )
+    if empty:
         return {
             "is_blank": True,
             "content_bbox": [0, 0, w, h],
@@ -1884,6 +2041,31 @@ def _detect_blank_and_measure_bbox(
     x1 = int(xs.max()) + bx + 1
     y0 = int(ys.min()) + by
     y1 = int(ys.max()) + by + 1
+
+    # Glyphs set inside the outer border zone (a caption 1.8 % from the paper edge) were left out of the box above and
+    # would be cropped mid-letter.  Glyph-sized marks that touch the zone and sit within reach of the content join it.
+    n_all, _, st_all, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    gx, gy = st_all[:, cv2.CC_STAT_LEFT], st_all[:, cv2.CC_STAT_TOP]
+    gw, gh_ = st_all[:, cv2.CC_STAT_WIDTH], st_all[:, cv2.CC_STAT_HEIGHT]
+    g_area = st_all[:, cv2.CC_STAT_AREA]
+    glyph_like = (g_area >= max(min_real_area, int(30 * scale * scale))) & (gh_ >= 8 * scale) & (gh_ <= h * 0.04) & (gw <= w * 0.4)
+    glyph_like[0] = False
+    in_zone = (gx < bx) | (gy < by) | (gx + gw > w - bx) | (gy + gh_ > h - by)
+    edge_pool = np.where(glyph_like & in_zone)[0]
+    reach = int(0.035 * max(h, w))
+    for _ in range(3):
+        if edge_pool.size == 0:
+            break
+        near = (
+            (gx[edge_pool] >= x0 - reach) & (gx[edge_pool] + gw[edge_pool] <= x1 + reach)
+            & (gy[edge_pool] >= y0 - reach) & (gy[edge_pool] + gh_[edge_pool] <= y1 + reach)
+        )
+        if not near.any():
+            break
+        take = edge_pool[near]
+        x0, y0 = int(min(x0, gx[take].min())), int(min(y0, gy[take].min()))
+        x1, y1 = int(max(x1, (gx[take] + gw[take]).max())), int(max(y1, (gy[take] + gh_[take]).max()))
+        edge_pool = edge_pool[~near]
 
     if margin_note_safe:
         col_x0, col_x1 = x0, x1
@@ -1908,14 +2090,17 @@ def _detect_blank_and_measure_bbox(
         and (vertical_fill >= 0.18)
     )
 
+    header_base, body_top = _header_and_body_tops(valid_mask, scale)
     return {
         "is_blank": False,
         "content_bbox": [x0, y0, x1, y1],
         "text_col_width": text_col_width,
         "content_height": content_height,
-        "is_full_prose": is_full_prose,
+        "is_full_prose": is_full_prose and not graphic,
         "page_w": w,
         "page_h": h,
+        "header_base": None if header_base is None else int(header_base + by),
+        "body_top": int(body_top + by),
     }
 
 
@@ -1933,10 +2118,14 @@ def _clean_single_image(
     settings_dict: Dict[str, Any],
     work_dir: str,
 ) -> Dict[str, Any]:
-    """Clean a single page image (or split half) applying only enabled conditional filters."""
+    """Clean a single page image (or split half) applying only enabled conditional filters.
+
+    Prose pages get the full text cleanup; pages the classifier marks as graphic (line art, notation,
+    figures) skip every prose-oriented pass and are rendered as gentle grayscale.
+    """
     dpi = int(settings_dict["dpi"])
     threshold = int(settings_dict["threshold"])
-    output_mode = str(settings_dict["output_mode"])
+    quality = str(settings_dict.get("quality_mode", "print_ready"))
     keep_page1_color = bool(settings_dict["keep_page1_color"])
 
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -1964,34 +2153,51 @@ def _clean_single_image(
     if bilevel_source:
         threshold = BILEVEL_SOURCE_THRESHOLD
         norm_gray = _smooth_bilevel_source(gray, dpi)
+    elif not _has_paper_reference(gray):
+        norm_gray = gray.copy()  # full-bleed photograph: keep its own tonal range, nothing to flat-field
     else:
         norm_gray = _normalize_background(gray, strength=settings_dict["background_norm_strength"])
 
-    # 4. Wide-angle fine deskew (before baseline dewarping so linear slope is already zero)
-    angle = _estimate_skew_angle(norm_gray, max_angle=float(settings_dict["deskew_max_angle"]))
-    if abs(angle) >= 0.15:
+    # 4. Precise fine deskew (text projection + rule verification, ~0.05 degree), before dewarping
+    no_paper = not _has_paper_reference(gray)
+    angle = 0.0 if no_paper else _estimate_skew_angle(norm_gray, max_angle=float(settings_dict["deskew_max_angle"]))
+    if abs(angle) >= 0.04:  # (a photograph has no text lines to level: rotating it would only add white wedges)
         norm_gray = _rotate_image(norm_gray, angle)
         if work_rgb is not None:
             work_rgb = _rotate_image(work_rgb, angle)
 
-    # 5. Conditional Spine Curvature / Baseline Dewarping
+    # 5. Conditional Spine Curvature / Baseline Dewarping (leaves flat pages untouched)
     if settings_dict.get("dewarp_spine_curvature", False) and not is_cover:
         norm_gray, work_rgb, _ = detect_and_dewarp_spine(norm_gray, work_rgb, dpi=dpi, apply_dewarp=True)
 
-    # 6. Classify photo / color presence
+    # 6. Classify the page: photo / colour / line-art / notation / table / faint
     detected_kind = _detect_photo_or_color(norm_gray, work_rgb, dpi=dpi)
+    if no_paper and detected_kind == "text" and float(gray.std()) > 12.0:
+        detected_kind = "photo_gray"  # full-bleed photograph / plate: never text, never blank
     photo_mask = _compute_photo_region_mask(norm_gray, dpi=dpi) if detected_kind != "text" else None
+    content = classify_page_content(norm_gray, dpi) if (detected_kind == "text" and not force_photo) else None
+    graphic = bool(content and content.graphic)
 
     # 7. Conditional Bleed-Through, Watermark, Stamp & Pencil-Underline Suppression
-    if settings_dict.get("suppress_bleed_and_marks", False) and not bilevel_source and not (is_cover and keep_page1_color):
+    if (
+        settings_dict.get("suppress_bleed_and_marks", False)
+        and not bilevel_source
+        and not graphic
+        and not (is_cover and keep_page1_color)
+    ):
         norm_gray = suppress_bleed_watermarks_underlines(norm_gray, work_rgb, dpi=dpi)
 
     # 8. Conditional Faded Ink / Low-Toner Recovery
-    if settings_dict.get("recover_faded_ink", False) and not bilevel_source and not (is_cover and keep_page1_color):
+    if (
+        settings_dict.get("recover_faded_ink", False)
+        and not bilevel_source
+        and not graphic
+        and not (is_cover and keep_page1_color)
+    ):
         norm_gray = recover_faded_ink_gray(norm_gray, photo_mask=photo_mask)
 
-    # 9. Conditional Diacritic-Safe Gentle Despeckle
-    if settings_dict.get("gentle_despeckle", False) and detected_kind == "text" and not force_photo:
+    # 9. Conditional Diacritic-Safe Distance-Gated Despeckle (open whitespace only)
+    if settings_dict.get("gentle_despeckle", False) and detected_kind == "text" and not force_photo and not graphic:
         norm_gray = _gentle_despeckle(norm_gray, dpi=dpi, threshold=threshold)
 
     # Page 1 / cover edge guard: wide cover lines ('W.Stölting-Richert') must never be clipped
@@ -1999,7 +2205,10 @@ def _clean_single_image(
     edge_guard = bool(is_cover or (source_page_1based == first_active and sub_index == 0))
 
     # 9b. Outer-margin noise mask (after deskew/dewarp): wipe specks, clips & border stripes outside content
-    if not force_photo and detected_kind != "photo_color" and not (is_cover and keep_page1_color):
+    full_bleed_photo = detected_kind == "photo_gray" and edge_guard  # a photographic cover keeps every pixel
+    if not force_photo and detected_kind != "photo_color" and not graphic and not full_bleed_photo \
+            and not (is_cover and keep_page1_color):
+        unmasked = norm_gray if detected_kind == "photo_gray" else None
         norm_gray, kept_box = _mask_outer_margin_noise(
             norm_gray,
             dpi=dpi,
@@ -2007,6 +2216,9 @@ def _clean_single_image(
             edge_guard=edge_guard,
             margin_note_safe=bool(settings_dict.get("margin_note_safe", False)),
         )
+        if unmasked is not None and photo_mask is not None and photo_mask.any():
+            keep_photo = cv2.dilate(photo_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31))) > 0
+            norm_gray = np.where(keep_photo, unmasked, norm_gray)  # plates are never wiped by the margin mask
         if kept_box is not None and work_rgb is not None:
             gx0, gy0, gx1, gy1 = kept_box
             masked_rgb = np.full_like(work_rgb, 255)
@@ -2018,19 +2230,29 @@ def _clean_single_image(
         detected_kind == "text"
         and not force_photo
         and not is_cover
+        and not graphic
         and not settings_dict.get("margin_note_safe", False)
     ):
         norm_gray = _clean_page_gutters(norm_gray, dpi=dpi, threshold=threshold)
 
-    # 10. Measure geometry & blank status
+    # 10. Measure geometry & blank status (graphics: full-content union box, nothing is ever cropped into)
     geom = _detect_blank_and_measure_bbox(
         norm_gray,
         threshold=threshold,
         dpi=dpi,
         margin_note_safe=bool(settings_dict["margin_note_safe"]),
         edge_guard=edge_guard,
+        graphic=graphic,
     )
+    if geom["is_blank"] and no_paper and detected_kind != "text":
+        h_full, w_full = norm_gray.shape
+        geom.update(is_blank=False, content_bbox=[0, 0, w_full, h_full], text_col_width=w_full,
+                    content_height=h_full, is_full_prose=False)
     geom["edge_guard"] = edge_guard
+    geom["graphic"] = graphic
+    geom["music"] = bool(content and content.music)
+    geom["table"] = bool(content and content.table)
+    geom["faint"] = bool(content and content.faint)
 
     if geom["is_blank"]:
         return {
@@ -2045,22 +2267,32 @@ def _clean_single_image(
             **geom,
         }
 
-    # 11. Decide final tone encoding
+    # 11. Decide final tone encoding.  Print-Ready = smooth 8-bit grayscale everywhere.  Compact 1-bit keeps
+    #     only running prose as 1-bit; figures, notation, halftones, faint tables and colour stay grayscale/colour.
+    faint_table = bool(content and content.table and content.faint)
     if (is_cover and keep_page1_color) or force_photo:
-        render_kind = "color" if detected_kind == "photo_color" or (is_cover and keep_page1_color) else "grayscale"
-    elif output_mode == "bilevel":
+        render_kind = "color" if detected_kind == "photo_color" or (is_cover and keep_page1_color) else "photo_gray"
+    elif detected_kind == "photo_color":
+        render_kind = "color"
+    elif detected_kind == "photo_gray":
+        render_kind = "photo_gray"
+    elif graphic or faint_table:
+        render_kind = "graphic_gray"
+    elif quality == "compact_1bit":
         render_kind = "bilevel"
-    elif output_mode == "grayscale":
-        render_kind = "grayscale"
-    else:  # hybrid
-        if detected_kind == "photo_color":
-            render_kind = "color"
-        elif detected_kind == "photo_gray":
-            render_kind = "grayscale"
-        else:
-            render_kind = "bilevel"
+    else:
+        render_kind = "text_gray"
+
+    if render_kind in ("photo_gray", "color"):
+        photo_box = _photo_content_bbox(norm_gray, dpi)
+        if photo_box is not None:
+            bx0, by0, bx1, by1 = geom["content_bbox"]
+            geom["content_bbox"] = [min(bx0, photo_box[0]), min(by0, photo_box[1]), max(bx1, photo_box[2]), max(by1, photo_box[3])]
+            geom["content_height"] = int(geom["content_bbox"][3] - geom["content_bbox"][1])
 
     tag = f"p{source_page_1based:05d}_{sub_index}"
+    gray_path = ""
+    bin_cut = 128
     if render_kind == "color" and work_rgb is not None:
         rgb_float = work_rgb.astype(np.float32)
         p95 = np.percentile(rgb_float, 95, axis=(0, 1))
@@ -2068,19 +2300,32 @@ def _clean_single_image(
         clean_rgb = np.clip(rgb_float * scale_c[None, None, :], 0, 255).astype(np.uint8)
         clean_path = os.path.join(work_dir, f"{tag}_color.png")
         Image.fromarray(clean_rgb, mode="RGB").save(clean_path, format="PNG", compress_level=1)
-    elif render_kind == "grayscale":
+    elif render_kind == "photo_gray":
         sharp_gray, _ = _apply_unsharp_and_binarize(norm_gray, threshold=threshold, dpi=dpi)
         clean_path = os.path.join(work_dir, f"{tag}_gray.png")
         Image.fromarray(sharp_gray, mode="L").save(clean_path, format="PNG", compress_level=1)
-    else:
+    elif render_kind == "graphic_gray":
+        tone = print_tone_curve(norm_gray, s_curve=0.25)  # gentle: no sharpening, hairlines and labels stay open
+        clean_path = os.path.join(work_dir, f"{tag}_graphic.png")
+        Image.fromarray(tone, mode="L").save(clean_path, format="PNG", compress_level=1)
+    elif render_kind == "text_gray":
+        tone = print_tone_curve(norm_gray)
+        clean_path = os.path.join(work_dir, f"{tag}_text.png")
+        Image.fromarray(tone, mode="L").save(clean_path, format="PNG", compress_level=1)
+    else:  # bilevel (Compact 1-Bit): decide on stroke-safe ink, keep the anti-aliased tone page for OCR
         if bilevel_source:
-            bilevel = np.where(norm_gray < threshold, 0, 255).astype(np.uint8)
+            soft = np.where(norm_gray < threshold, 0, 255).astype(np.uint8)
         else:
-            _, bilevel = _apply_unsharp_and_binarize(norm_gray, threshold=threshold, dpi=dpi)
-        clean_path = os.path.join(work_dir, f"{tag}_bin.png")
-        Image.fromarray(bilevel, mode="L").convert("1", dither=Image.Dither.NONE).save(
-            clean_path, format="PNG", compress_level=1
-        )
+            soft = compact_soft_ink(norm_gray, dpi)
+            hard = np.where(soft < 128, 0, 255).astype(np.uint8)
+            erased = _drop_faint_halo_components(hard, norm_gray, threshold, dpi / 300.0)
+            if erased.any():
+                soft[erased] = 255
+        clean_path = os.path.join(work_dir, f"{tag}_ink.png")
+        Image.fromarray(soft, mode="L").save(clean_path, format="PNG", compress_level=1)
+        gray_path = os.path.join(work_dir, f"{tag}_ocr.png")
+        Image.fromarray(print_tone_curve(norm_gray), mode="L").save(gray_path, format="PNG", compress_level=1)
+        bin_cut = 140
 
     return {
         "source_page": source_page_1based,
@@ -2091,7 +2336,8 @@ def _clean_single_image(
         "skew_angle": angle,
         "rotated_cw": applied_rot_cw,
         "clean_path": clean_path,
-        "bin_cut": 128 if bilevel_source else 180,
+        "gray_path": gray_path,
+        "bin_cut": bin_cut,
         **geom,
     }
 
@@ -2145,12 +2391,15 @@ def _clean_source_page_worker(args: Tuple[str, int, Dict[str, Any], str]) -> Lis
 
     # If fix_orientation is enabled and a sideways 2-up spread was rotated 90/270 or 180, orient before 2-up split
     pre_rot_cw = 0
-    if settings_dict.get("fix_orientation", False) and not is_cover:
+    # Rotated-table awareness: a page whose text runs vertically is oriented even when the global option is
+    # off (the geometric hint is cheap; the OSD probe only runs for suspects or when the option is on).
+    if not is_cover:
         pre_gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        # Only pre-rotate full spread before splitting if whole page is rotated (180 or sideways portrait->landscape)
-        pre_rot_cw = detect_page_orientation_cw(pre_gray)
-        if pre_rot_cw != 0:
-            rgb = rotate_orthogonal_cw(rgb, pre_rot_cw)
+        if settings_dict.get("fix_orientation", False) or looks_rotated_quarter_turn(pre_gray):
+            # Only pre-rotate full spread before splitting if whole page is rotated (180 or sideways portrait->landscape)
+            pre_rot_cw = detect_page_orientation_cw(pre_gray)
+            if pre_rot_cw != 0:
+                rgb = rotate_orthogonal_cw(rgb, pre_rot_cw)
 
     h, w = rgb.shape[:2]
     if split_2up and not is_cover and (w > h * 1.1):
@@ -2164,12 +2413,21 @@ def _clean_source_page_worker(args: Tuple[str, int, Dict[str, Any], str]) -> Lis
     # Disable double orientation check inside _clean_single_image since we already checked above
     sub_settings = dict(settings_dict)
     sub_settings["_bilevel_source"] = bilevel_source
-    if pre_rot_cw != 0 or settings_dict.get("fix_orientation", False):
-        sub_settings["fix_orientation"] = False
+    sub_settings["fix_orientation"] = False  # orientation was decided above for the whole page
 
     results: List[Dict[str, Any]] = []
     for sub_idx in range(len(halves)):
         img, halves[sub_idx] = halves[sub_idx], None  # free each half as soon as it is done
+        half_rot_cw = 0
+        if len(halves) > 1 and not is_cover:
+            # One page of a spread can carry a sideways table while its neighbour is upright: the spread as a
+            # whole looked fine above, so each half is checked (and turned upright) on its own.
+            half_gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+            if looks_rotated_quarter_turn(half_gray):
+                half_rot_cw = detect_page_orientation_cw(half_gray)
+                if half_rot_cw != 0:
+                    img = rotate_orthogonal_cw(img, half_rot_cw)
+            del half_gray
         res = _clean_single_image(
             rgb=img,
             source_page_1based=source_page_1based,
@@ -2179,8 +2437,8 @@ def _clean_source_page_worker(args: Tuple[str, int, Dict[str, Any], str]) -> Lis
             settings_dict=sub_settings,
             work_dir=work_dir,
         )
-        if pre_rot_cw != 0:
-            res["rotated_cw"] = pre_rot_cw
+        if pre_rot_cw != 0 or half_rot_cw != 0:
+            res["rotated_cw"] = (pre_rot_cw + half_rot_cw) % 360
         results.append(res)
     return results
 
@@ -2215,131 +2473,163 @@ def _padded_crop_box(meta: Dict[str, Any], dpi: int) -> Tuple[int, int, int, int
     )
 
 
+BOOK_MARGIN_MM = (15.0, 15.0, 15.0, 17.5)  # left, top, right, bottom: print-ready book margins
+COMPACT_MARGIN_MM = 6.0
+MIN_PORTRAIT_ASPECT = 1.25  # book canvases are never squarer than this (height / width)
+
+
+def margin_pads_px(settings: Any, dpi: int) -> Tuple[int, int, int, int]:
+    """Per-side output margins (left, top, right, bottom) in pixels for the selected margin preset."""
+    style = str(getattr(settings, "margin_style", "book"))
+    if style == "compact":
+        mm = (COMPACT_MARGIN_MM,) * 4
+    elif style == "custom":
+        mm = (float(settings.padding_mm),) * 4
+    else:
+        mm = BOOK_MARGIN_MM
+    return tuple(int(round(v / 25.4 * dpi)) for v in mm)  # type: ignore[return-value]
+
+
+def _page_header_offset(meta: Dict[str, Any], dpi: int, median_col_w: float) -> Optional[float]:
+    """Scaled distance from the padded crop top to the running-header baseline (None without a header)."""
+    hb = meta.get("header_base")
+    if hb is None or meta.get("is_cover") or meta.get("graphic") or meta.get("is_blank"):
+        return None
+    _, cy0, _, _ = _padded_crop_box(meta, dpi)
+    return float(hb - cy0) * _prose_scale_for_page(meta, median_col_w)
+
+
+def _compose_layout(
+    meta: Dict[str, Any], doc_stats: Dict[str, Any], dpi: int, normalize_geometry: bool
+) -> Dict[str, Any]:
+    """Where (and at which scale) a cleaned page lands on the uniform output canvas."""
+    out_w, out_h = int(doc_stats["out_w"]), int(doc_stats["out_h"])
+    pad_l, pad_t = int(doc_stats["pad_l"]), int(doc_stats["pad_t"])
+    pad_r, pad_b = int(doc_stats["pad_r"]), int(doc_stats["pad_b"])
+    avail_w = max(16, out_w - pad_l - pad_r)
+    avail_h = max(16, out_h - pad_t - pad_b)
+    page_w, page_h = int(meta["page_w"]), int(meta["page_h"])
+
+    if not normalize_geometry:
+        scale = min(avail_w / max(1, page_w), avail_h / max(1, page_h))
+        new_w, new_h = max(1, int(round(page_w * scale))), max(1, int(round(page_h * scale)))
+        return {
+            "crop": (0, 0, page_w, page_h), "size": (new_w, new_h),
+            "pos": (max(0, (out_w - new_w) // 2), max(0, (out_h - new_h) // 2)),
+        }
+
+    cx0, cy0, cx1, cy1 = _padded_crop_box(meta, dpi)
+    cw, ch = max(1, cx1 - cx0), max(1, cy1 - cy0)
+    is_full_prose = bool(meta.get("is_full_prose"))
+    scale = _prose_scale_for_page(meta, float(doc_stats["median_col_w"]))
+    if meta.get("is_cover") or meta.get("edge_guard"):
+        scale = min(scale, 1.0)  # whole content box fits; wide cover lines are never clipped
+    scale = min(scale, avail_w / cw, avail_h / ch)  # shrink only to fit, never clip
+    new_w = max(1, min(avail_w, int(round(cw * scale))))
+    new_h = max(1, min(avail_h, int(round(ch * scale))))
+
+    # Horizontal: full-width / centred content is centred; narrow left-set blocks keep the left margin.
+    src_center_off = abs(0.5 * (cx0 + cx1) - 0.5 * page_w) / max(1.0, float(page_w))
+    if is_full_prose or new_w >= avail_w * 0.85 or src_center_off <= 0.06 or meta.get("is_cover"):
+        px = pad_l + (avail_w - new_w) // 2
+    else:
+        px = pad_l
+
+    # Vertical: short isolated content that starts low stays centred; text pages sit on the top margin, and
+    # pages with a running header lock that header's baseline to the document-wide median row.
+    source_top_frac = cy0 / max(1.0, float(page_h))
+    centred = bool(meta.get("is_cover")) or (
+        (not is_full_prose) and (ch < page_h * 0.50) and (source_top_frac >= 0.25)
+    )
+    if centred:
+        py = pad_t + (avail_h - new_h) // 2
+    else:
+        py = pad_t
+        off = _page_header_offset(meta, dpi, float(doc_stats["median_col_w"]))
+        target = doc_stats.get("median_header_off")
+        if off is not None and target is not None and abs(off - target) <= 0.03 * out_h:
+            py = pad_t + int(round(target - off))
+    py = max(0, min(py, out_h - new_h))
+    px = max(0, min(px, out_w - new_w))
+    return {"crop": (cx0, cy0, cx1, cy1), "size": (new_w, new_h), "pos": (px, py)}
+
+
+def _paint_on_canvas(arr: np.ndarray, layout: Dict[str, Any], out_w: int, out_h: int) -> np.ndarray:
+    cx0, cy0, cx1, cy1 = layout["crop"]
+    new_w, new_h = layout["size"]
+    px, py = layout["pos"]
+    crop = arr[cy0:cy1, cx0:cx1]
+    scaled = new_w != crop.shape[1] or new_h != crop.shape[0]
+    shrinking = new_w < crop.shape[1]
+    if scaled:
+        crop = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC)
+    canvas = np.full((out_h, out_w) + arr.shape[2:], 255, dtype=np.uint8)
+    canvas[py : py + new_h, px : px + new_w] = crop[: out_h - py, : out_w - px]
+    return canvas
+
+
 def _compose_page_worker(
     args: Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], str, int]
 ) -> Dict[str, Any]:
     """Top-level worker: place a cleaned page on the uniform output canvas.
 
-    Tight Content-Box mode (normalize_geometry): the page's content box (+ safety) is cropped, scaled by
-    the 2-pass median text-column factor, shrunk only if needed to fit (never clipped), and placed inside
-    the tight canvas with `padding_mm` margins. Relative positions inside the content box (e.g. the gap
-    between the running header and the first body line) are preserved by the uniform scale.
+    The page's full content box (+ safety) is cropped, scaled by the median text-column factor (full prose
+    pages only), shrunk if needed to fit (never clipped) and placed inside the preset margins.  1-bit
+    compact pages are composed from a soft ink image that is thresholded once, after all geometry; a matching
+    anti-aliased grayscale page is composed for OCR.
     """
     meta, doc_stats, settings_dict, work_dir, out_idx = args
-
-    out_w = int(doc_stats["out_w"])
-    out_h = int(doc_stats["out_h"])
-    pad_px = int(doc_stats["pad_px"])
-    median_col_w = float(doc_stats["median_col_w"])
+    out_w, out_h = int(doc_stats["out_w"]), int(doc_stats["out_h"])
     normalize_geometry = bool(settings_dict["normalize_geometry"])
     dpi = int(settings_dict["dpi"])
-
     render_kind = meta["render_kind"]
+
+    result: Dict[str, Any] = {
+        "out_idx": out_idx, "source_page": meta["source_page"], "render_kind": render_kind,
+        "final_path": "", "ocr_path": "", "out_w": out_w, "out_h": out_h, "dpi": dpi,
+    }
     if render_kind == "blank" or not meta.get("clean_path"):
-        return {
-            "out_idx": out_idx,
-            "source_page": meta["source_page"],
-            "render_kind": "blank",
-            "final_path": "",
-            "out_w": out_w,
-            "out_h": out_h,
-            "dpi": dpi,
-        }
+        result["render_kind"] = "blank"
+        return result
 
-    avail_w = max(16, out_w - 2 * pad_px)
-    avail_h = max(16, out_h - 2 * pad_px)
-
-    pil_img = Image.open(meta["clean_path"])
-    if render_kind in ("bilevel", "grayscale"):
-        arr = np.array(pil_img.convert("L"), dtype=np.uint8)
-    else:
-        arr = np.array(pil_img.convert("RGB"), dtype=np.uint8)
-
-    page_h, page_w = arr.shape[:2]
-    canvas = (
-        np.full((out_h, out_w, 3), 255, dtype=np.uint8)
-        if arr.ndim == 3
-        else np.full((out_h, out_w), 255, dtype=np.uint8)
-    )
-
-    if not normalize_geometry:
-        # Classic mode: whole source page fitted inside the median page canvas
-        scale = min(avail_w / max(1, page_w), avail_h / max(1, page_h))
-        new_w = max(1, int(round(page_w * scale)))
-        new_h = max(1, int(round(page_h * scale)))
-        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-        resized = cv2.resize(arr, (new_w, new_h), interpolation=interp)
-        px = max(0, (out_w - new_w) // 2)
-        py = max(0, (out_h - new_h) // 2)
-        canvas[py : py + new_h, px : px + new_w] = resized[: out_h - py, : out_w - px]
-    else:
-        meta_dims = dict(meta)
-        meta_dims["page_w"], meta_dims["page_h"] = page_w, page_h
-        cx0, cy0, cx1, cy1 = _padded_crop_box(meta_dims, dpi)
-        crop = arr[cy0:cy1, cx0:cx1]
-        cw = max(1, cx1 - cx0)
-        ch = max(1, cy1 - cy0)
-
-        is_full_prose = bool(meta.get("is_full_prose"))
-        scale = _prose_scale_for_page(meta, median_col_w)
-        if meta.get("is_cover") or meta.get("edge_guard"):
-            # Cover / Page 1 edge guard: fit the WHOLE content box (never clip wide lines)
-            scale = min(scale, 1.0)
-        max_fit_scale = min(avail_w / cw, avail_h / ch)
-        if scale > max_fit_scale:
-            scale = max_fit_scale
-
-        new_w = max(1, min(avail_w, int(round(cw * scale))))
-        new_h = max(1, min(avail_h, int(round(ch * scale))))
-        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-        resized = cv2.resize(crop, (new_w, new_h), interpolation=interp)
-
-        # Horizontal placement: full-width / centered source content is centered; narrow left-set
-        # blocks (short final lines, left-aligned figures) keep the left text edge at the margin.
-        src_center_off = abs(0.5 * (cx0 + cx1) - 0.5 * page_w) / max(1.0, float(page_w))
-        if is_full_prose or new_w >= avail_w * 0.85 or src_center_off <= 0.06 or meta.get("is_cover"):
-            px = pad_px + (avail_w - new_w) // 2
-        else:
-            px = pad_px
-
-        # Vertical placement: text pages are top-aligned at the margin; short isolated content that
-        # starts low on the source page (figure / epigraph pages) stays vertically centered.
-        source_top_frac = cy0 / max(1.0, float(page_h))
-        if meta.get("is_cover") or ((not is_full_prose) and (ch < page_h * 0.50) and (source_top_frac >= 0.25)):
-            py = pad_px + (avail_h - new_h) // 2
-        else:
-            py = pad_px
-
-        py = max(0, min(py, out_h - new_h))
-        px = max(0, min(px, out_w - new_w))
-        canvas[py : py + new_h, px : px + new_w] = resized
+    with Image.open(meta["clean_path"]) as pil_img:
+        arr = np.array(pil_img.convert("RGB" if render_kind == "color" else "L"), dtype=np.uint8)
+    meta_dims = dict(meta)
+    meta_dims["page_h"], meta_dims["page_w"] = arr.shape[:2]
+    layout = _compose_layout(meta_dims, doc_stats, dpi, normalize_geometry)
+    canvas = _paint_on_canvas(arr, layout, out_w, out_h)
+    del arr
 
     if render_kind == "bilevel":
-        bin_canvas = np.where(canvas < int(meta.get("bin_cut", 180)), 0, 255).astype(np.uint8)
+        bin_canvas = np.where(canvas < int(meta.get("bin_cut", 128)), 0, 255).astype(np.uint8)
         final_path = os.path.join(work_dir, f"final_{out_idx:05d}.png")
         Image.fromarray(bin_canvas, mode="L").convert("1", dither=Image.Dither.NONE).save(
             final_path, format="PNG", dpi=(dpi, dpi), optimize=True
         )
-    elif render_kind == "grayscale":
+        if meta.get("gray_path"):
+            with Image.open(meta["gray_path"]) as g_img:
+                g_arr = np.array(g_img.convert("L"), dtype=np.uint8)
+            ocr_path = os.path.join(work_dir, f"ocr_{out_idx:05d}.png")
+            Image.fromarray(_paint_on_canvas(g_arr, layout, out_w, out_h), mode="L").save(
+                ocr_path, format="PNG", dpi=(dpi, dpi), compress_level=1
+            )
+            result["ocr_path"] = ocr_path
+    elif render_kind == "text_gray":  # lossless Flate, packed to 4-bit indexed gray (16..6 levels by page budget)
+        final_path = os.path.join(work_dir, f"final_{out_idx:05d}.png")
+        result["gray_levels"] = save_indexed_gray_png(canvas, final_path, dpi)
+        result["indexed"] = True
+    elif render_kind == "graphic_gray":  # music / diagrams / ruled tables / gray fills: always the finest 16 levels
+        final_path = os.path.join(work_dir, f"final_{out_idx:05d}.png")
+        result["gray_levels"] = save_indexed_gray_png(canvas, final_path, dpi, steps=(16,))
+        result["indexed"] = True
+    elif render_kind == "photo_gray":
         final_path = os.path.join(work_dir, f"final_{out_idx:05d}.jpg")
-        Image.fromarray(canvas, mode="L").save(
-            final_path, format="JPEG", quality=82, optimize=True, dpi=(dpi, dpi)
-        )
+        Image.fromarray(canvas, mode="L").save(final_path, format="JPEG", quality=90, optimize=True, dpi=(dpi, dpi))
     else:
         final_path = os.path.join(work_dir, f"final_{out_idx:05d}.jpg")
-        Image.fromarray(canvas, mode="RGB").save(
-            final_path, format="JPEG", quality=84, optimize=True, dpi=(dpi, dpi)
-        )
-
-    return {
-        "out_idx": out_idx,
-        "source_page": meta["source_page"],
-        "render_kind": render_kind,
-        "final_path": final_path,
-        "out_w": out_w,
-        "out_h": out_h,
-        "dpi": dpi,
-    }
+        Image.fromarray(canvas, mode="RGB").save(final_path, format="JPEG", quality=88, optimize=True, dpi=(dpi, dpi))
+    result["final_path"] = final_path
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2351,16 +2641,14 @@ def _compute_document_stats(
     cleaned_pages: List[Dict[str, Any]],
     settings: CleaningSettings,
 ) -> Dict[str, Any]:
-    """Compute the output canvas and Pass-1 median text-column geometry.
+    """Compute the uniform output canvas, the median text-column width and the locked header baseline.
 
-    Tight Content-Box Auto-Crop (normalize_geometry=True): compact articles/books are no longer forced
-    onto oversized A4/Letter canvases. The canvas is
-        width  = median(scaled content-box width)          + 2 * margin
-        height = 98th percentile(scaled content-box height) + 2 * margin
-    with the margin taken from `padding_mm` (default 4.0 mm). Cover / Page 1 pages are fitted inside it.
+    Canvas = median(scaled content width) + side margins by 98th-percentile(scaled content height) +
+    top/bottom margins; the margins come from the preset (Print-Ready Book ~15 mm, Compact ~6 mm).
+    Book canvases are kept portrait.
     """
     dpi = int(settings.dpi)
-    pad_px = int(round((settings.padding_mm / 25.4) * dpi))
+    pad_l, pad_t, pad_r, pad_b = margin_pads_px(settings, dpi)
     non_blank = [p for p in cleaned_pages if not p["is_blank"]]
     ref_pages = non_blank if non_blank else cleaned_pages
 
@@ -2373,57 +2661,65 @@ def _compute_document_stats(
     col_sample = full_prose if full_prose else [p for p in non_blank if not p["is_cover"] and p["text_col_width"] > 0]
     median_col_w = float(np.median([p["text_col_width"] for p in col_sample])) if col_sample else 0.0
 
+    base = {
+        "pad_l": pad_l, "pad_t": pad_t, "pad_r": pad_r, "pad_b": pad_b,
+        "median_col_w": median_col_w, "median_page_w": median_page_w,
+        "median_header_off": None, "base_scale": 1.0,
+    }
+
     if not settings.normalize_geometry:
         if median_page_w > median_page_h:
             out_w, out_h = int(round(8.27 * dpi)), int(round(11.69 * dpi))
         else:
             out_w, out_h = int(round(median_page_w)), int(round(median_page_h))
-        return {
-            "out_w": out_w,
-            "out_h": out_h,
-            "pad_px": pad_px,
-            "median_col_w": median_col_w,
-            "median_page_w": median_page_w,
-            "median_top_y": float(pad_px),
-            "base_scale": 1.0,
-            "tight_crop": False,
-        }
+        return {**base, "out_w": out_w, "out_h": out_h, "tight_crop": False}
 
     body_pages = [p for p in non_blank if not p["is_cover"]] or non_blank
     box_ws: List[float] = []
     box_hs: List[float] = []
+    header_offs: List[float] = []
     for p in body_pages:
         x0, y0, x1, y1 = _padded_crop_box(p, dpi)
         s = _prose_scale_for_page(p, median_col_w)
         box_ws.append(max(1.0, (x1 - x0) * s))
         box_hs.append(max(1.0, (y1 - y0) * s))
+        off = _page_header_offset(p, dpi, median_col_w)
+        if off is not None:
+            header_offs.append(off)
 
     if box_ws:
         content_w = float(np.median(box_ws))
         content_h = float(np.percentile(box_hs, 98))
     else:
-        content_w, content_h = median_page_w - 2 * pad_px, median_page_h - 2 * pad_px
+        content_w = median_page_w - pad_l - pad_r
+        content_h = median_page_h - pad_t - pad_b
+
+    # Header baselines are only locked when most header pages agree (an isolated "header" is no header)
+    median_header_off: Optional[float] = None
+    if len(header_offs) >= max(2, int(0.3 * len(body_pages))):
+        median_header_off = float(np.median(header_offs))
 
     min_dim = int(round(1.5 * dpi))
-    out_w = max(min_dim, int(round(content_w + 2 * pad_px)))
-    out_h = max(min_dim, int(round(content_h + 2 * pad_px)))
+    out_w = max(min_dim, int(round(content_w + pad_l + pad_r)))
+    out_h = max(min_dim, int(round(content_h + pad_t + pad_b)))
+    if str(settings.margin_style) == "book":
+        out_h = max(out_h, int(round(MIN_PORTRAIT_ASPECT * out_w)))
 
     return {
-        "out_w": out_w,
-        "out_h": out_h,
-        "pad_px": pad_px,
-        "median_col_w": median_col_w,
-        "median_page_w": median_page_w,
-        "median_top_y": float(pad_px),
-        "base_scale": 1.0,
-        "tight_crop": True,
-        "content_w_px": round(content_w, 1),
-        "content_h_p98_px": round(content_h, 1),
+        **base, "out_w": out_w, "out_h": out_h, "tight_crop": True,
+        "median_header_off": median_header_off,
+        "content_w_px": round(content_w, 1), "content_h_p98_px": round(content_h, 1),
     }
 
 
-def _assemble_pre_ocr_pdf(composed_pages: List[Dict[str, Any]], output_pdf: Path) -> None:
-    """Assemble uniform composed page images into a clean pre-OCR PDF via PyMuPDF."""
+def _assemble_pre_ocr_pdf(
+    composed_pages: List[Dict[str, Any]], output_pdf: Path, prefer_ocr_image: bool = False
+) -> None:
+    """Assemble uniform composed page images into a clean pre-OCR PDF via PyMuPDF.
+
+    prefer_ocr_image: use each page's anti-aliased grayscale OCR image where one exists (Compact 1-bit pages),
+    so Tesseract reads smooth strokes while the final layer stays 1-bit.
+    """
     doc = pymupdf.open()
     try:
         for item in composed_pages:
@@ -2431,9 +2727,14 @@ def _assemble_pre_ocr_pdf(composed_pages: List[Dict[str, Any]], output_pdf: Path
             w_pt = item["out_w"] * 72.0 / dpi
             h_pt = item["out_h"] * 72.0 / dpi
             page = doc.new_page(width=w_pt, height=h_pt)
-            if item["render_kind"] != "blank" and item["final_path"]:
-                page.insert_image(page.rect, filename=item["final_path"])
-        doc.save(str(output_pdf), garbage=3, deflate=True)
+            image_path = (item.get("ocr_path") if prefer_ocr_image else "") or item["final_path"]
+            if item["render_kind"] != "blank" and image_path:
+                xref = add_indexed_image_xref(doc, image_path) if item.get("indexed") and image_path == item["final_path"] else None
+                if xref:
+                    page.insert_image(page.rect, xref=xref)
+                else:
+                    page.insert_image(page.rect, filename=image_path)
+        doc.save(str(output_pdf), garbage=3, deflate=False)  # image streams are already Flate-packed
     finally:
         doc.close()
 
@@ -2457,8 +2758,11 @@ def _run_ocrmypdf(
     output_pdf: Path,
     languages: List[str],
     jobs: Optional[int] = None,
+    optimize: int = 1,
 ) -> None:
-    """Run ocrmypdf with fresh OCR and strictly lossless level-3 optimization (NEVER --jbig2-lossy)."""
+    """Run ocrmypdf on an image-only PDF.  Images are never re-rendered (--skip-text) and optimization is
+    strictly lossless: level 1 keeps Flate/JPEG pages byte-exact and packs 1-bit pages with lossless JBIG2
+    (levels 2-3 would re-encode JPEG photos; --jbig2-lossy is NEVER used)."""
     env = build_tool_env()
     ocrmypdf_bin = shutil.which("ocrmypdf", path=env["PATH"])
     if not ocrmypdf_bin:
@@ -2472,9 +2776,9 @@ def _run_ocrmypdf(
         ocrmypdf_bin,
         "--language",
         lang_str,
-        "--force-ocr",
+        "--skip-text",
         "--optimize",
-        "3",
+        str(int(optimize)),
         "--output-type",
         "pdf",
         "--jobs",
@@ -2499,6 +2803,55 @@ def _run_ocrmypdf(
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"ocrmypdf failed (exit {proc.returncode}): {err_msg[-1200:]}")
+
+
+def _ocr_composed_pages(
+    composed: List[Dict[str, Any]], work_dir: Path, output_pdf: Path, languages: List[str], jobs: int
+) -> None:
+    """OCR composed pages into `output_pdf` (searchable, lossless).
+
+    Compact 1-bit pages are read from their smooth anti-aliased grayscale twin (Tesseract is markedly more
+    accurate on it than on hard 1-bit), then the 1-bit image replaces the grayscale one beneath the text layer
+    and a final lossless pass packs it with JBIG2.  If the swap is not possible the grayscale page is kept.
+    """
+    two_pass = any(c.get("ocr_path") for c in composed)
+    pre_ocr_pdf = work_dir / f"pre_{output_pdf.stem}.pdf"
+    _assemble_pre_ocr_pdf(composed, pre_ocr_pdf, prefer_ocr_image=two_pass)
+    if not two_pass:
+        _run_ocrmypdf(pre_ocr_pdf, output_pdf, languages, jobs=jobs, optimize=1)
+        return
+    gray_pdf = work_dir / f"gray_{output_pdf.stem}.pdf"
+    _run_ocrmypdf(pre_ocr_pdf, gray_pdf, languages, jobs=jobs, optimize=0)
+    swapped_pdf = work_dir / f"swapped_{output_pdf.stem}.pdf"
+    if _swap_in_final_images(gray_pdf, composed, swapped_pdf):
+        _run_ocrmypdf(swapped_pdf, output_pdf, languages, jobs=jobs, optimize=1)
+    else:
+        _run_ocrmypdf(gray_pdf, output_pdf, languages, jobs=jobs, optimize=1)
+
+
+def _swap_in_final_images(ocr_pdf: Path, composed_pages: List[Dict[str, Any]], output_pdf: Path) -> int:
+    """Replace each OCR'd page's smooth grayscale image with its final 1-bit image (text layer untouched).
+
+    Returns the number of swapped pages; pages whose structure is unexpected keep the grayscale image.
+    """
+    swapped = 0
+    doc = pymupdf.open(str(ocr_pdf))
+    try:
+        for idx, item in enumerate(composed_pages):
+            if idx >= len(doc) or not item.get("ocr_path") or not item.get("final_path"):
+                continue
+            images = doc[idx].get_images(full=True)
+            if len(images) != 1:
+                continue
+            try:
+                doc[idx].replace_image(images[0][0], filename=item["final_path"])
+                swapped += 1
+            except Exception:
+                continue
+        doc.save(str(output_pdf), garbage=3, deflate=True)
+    finally:
+        doc.close()
+    return swapped
 
 
 # ---------------------------------------------------------------------------
@@ -2576,8 +2929,8 @@ def process_pdf(
             src_doc.close()
 
         excluded_set = set(int(p) for p in settings.excluded_pages if 1 <= int(p) <= original_pages)
-        if settings.remove_database_cover and db_cover["detected"] and original_pages >= 2:
-            excluded_set.add(1)
+        if settings.remove_database_cover and original_pages >= 2:
+            excluded_set |= {int(pg) for pg in db_cover.get("pages", [])}
 
         active_source_pages = [p for p in range(1, original_pages + 1) if p not in excluded_set]
         if not active_source_pages:
@@ -2586,7 +2939,9 @@ def process_pdf(
         rotated_pages_count = 0
         dropped_blanks = 0
         source_to_output_page: Dict[int, int] = {}
-        page_kinds: Dict[str, int] = {"bilevel": 0, "grayscale": 0, "color": 0, "blank": 0, "vector": 0}
+        page_kinds: Dict[str, int] = {
+            "bilevel": 0, "text_gray": 0, "graphic_gray": 0, "photo_gray": 0, "color": 0, "blank": 0, "vector": 0,
+        }
 
         # ==================================================================
         # PATH A: Born-Digital Vector Passthrough (Zero Rasterization Loss)
@@ -2717,8 +3072,6 @@ def process_pdf(
                 rk = c["render_kind"]
                 page_kinds[rk] = page_kinds.get(rk, 0) + 1
 
-            pre_ocr_pdf = work_dir / "pre_ocr.pdf"
-            _assemble_pre_ocr_pdf(composed_ordered, pre_ocr_pdf)
 
             # Step 3: Multilingual Lossless OCR
             emit(
@@ -2728,10 +3081,11 @@ def process_pdf(
                 f"Running multilingual OCR ({'+'.join(settings.ocr_languages)}) and lossless compression...",
             )
             pre_nav_pdf = work_dir / "ocr_out.pdf"
-            _run_ocrmypdf(
-                pre_ocr_pdf,
+            _ocr_composed_pages(
+                composed_ordered,
+                work_dir,
                 pre_nav_pdf,
-                languages=settings.ocr_languages,
+                settings.ocr_languages,
                 jobs=min(os.cpu_count() or 4, 8, ram_limit + 2),  # OCR jobs are far lighter than cleanup
             )
             emit("ocr", len(composed_ordered), len(composed_ordered), "OCR and lossless compression complete")
@@ -2829,8 +3183,9 @@ def _build_result_summary_badges(
 
     if was_unlocked:
         badges.append("Unlocked PDF Restrictions")
-    if db_cover.get("detected") and settings.remove_database_cover and original_pages >= 2:
-        badges.append(f"Removed {db_cover['provider']} Cover")
+    if db_cover.get("pages") and settings.remove_database_cover and original_pages >= 2:
+        providers = sorted(set(db_cover.get("providers", {}).values()))
+        badges.append(f"Dropped {'/'.join(providers) or 'Archive'} Splash ({len(db_cover['pages'])} pg)")
     if settings.split_2up and not settings.born_digital_passthrough:
         badges.append("2-Up Spread Split")
     if rotated_pages_count > 0:
@@ -3003,10 +3358,8 @@ def generate_preview(
         finally:
             before_doc.close()
 
-        mini_pre = work_dir / "preview_pre.pdf"
         mini_ocr = work_dir / "preview_ocr.pdf"
-        _assemble_pre_ocr_pdf(composed_preview, mini_pre)
-        _run_ocrmypdf(mini_pre, mini_ocr, languages=settings.ocr_languages, jobs=min(4, os.cpu_count() or 2))
+        _ocr_composed_pages(composed_preview, work_dir, mini_ocr, settings.ocr_languages, jobs=min(4, os.cpu_count() or 2))
 
         mini_size = mini_ocr.stat().st_size
         ocr_doc = pymupdf.open(str(mini_ocr))
@@ -3122,47 +3475,58 @@ def _is_citation_line(line: str) -> bool:
     return bool(re.match(r"^[A-ZÇĞİÖŞÜ]{3,}[A-Za-zÇĞİÖŞÜçğıöşü]*\s*,", s))
 
 
-def select_strict_ocr_languages(text: str) -> Tuple[List[str], Dict[str, float]]:
-    """Choose OCR languages strictly from Latin BODY prose (bibliography/citation lines ignored).
-
-    - 'tur' alone when >95% of language-identifiable body words are Turkish (foreign titles in
-      KAYNAKÇA citations can then never inject foreign accents),
-    - otherwise the dominant body language plus a second Latin language only when it is really present
-      (>= 5% of identifiable words), e.g. 'tur+eng'.
-    Returns (languages, shares). Empty list when the text is too short to decide.
-    """
-    body_lines = [ln for ln in (text or "").splitlines() if ln.strip() and not _is_citation_line(ln)]
-    tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĞğİıŞş]{2,}", " ".join(body_lines))
+def _language_votes(text: str) -> Dict[str, float]:
+    """Per-language vote weights for the Latin tokens of `text` (diacritics, stopwords, suffix cues)."""
     votes: Dict[str, float] = {"tur": 0.0, "eng": 0.0, "fra": 0.0, "deu": 0.0}
-    for raw in tokens:
+    for raw in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĞğİıŞş]{2,}", text):
         tok = raw.lower()
         if any(ch in raw for ch in "ğĞşŞıİ") or tok in _LANG_STOPWORDS["tur"]:
             votes["tur"] += 1.0
-            continue
-        if tok in _LANG_STOPWORDS["eng"] or (re.search(r"[wqx]", tok) and not re.search(r"[çöü]", tok)):
+        elif tok in _LANG_STOPWORDS["eng"] or (re.search(r"[wqx]", tok) and not re.search(r"[çöü]", tok)):
             votes["eng"] += 1.0
-            continue
-        if tok in _LANG_STOPWORDS["fra"] or re.search(r"[éèêàùœ]", tok):
+        elif tok in _LANG_STOPWORDS["fra"] or re.search(r"[éèêàùœ]", tok):
             votes["fra"] += 1.0
-            continue
-        if tok in _LANG_STOPWORDS["deu"] or re.search(r"[ßä]", tok):
+        elif tok in _LANG_STOPWORDS["deu"] or re.search(r"[ßä]", tok):
             votes["deu"] += 1.0
-            continue
-        if len(tok) >= 5 and _TUR_SUFFIX_RE.search(tok):
+        elif len(tok) >= 5 and _TUR_SUFFIX_RE.search(tok):
             votes["tur"] += 0.5
+    return votes
 
-    total = sum(votes.values())
-    if total < 12.0:
-        return [], {}
-    shares = {k: round(v / total, 3) for k, v in votes.items()}
-    ranked = sorted(shares.items(), key=lambda kv: kv[1], reverse=True)
-    top_lang, top_share = ranked[0]
-    if top_share > 0.95:
-        return [top_lang], shares
-    second_lang, second_share = ranked[1]
-    if second_share >= 0.05:
-        return [top_lang, second_lang], shares
-    return [top_lang], shares
+
+SECONDARY_LANGUAGE_MIN_SHARE = 0.04
+MAX_OCR_LANGUAGES = 3
+
+
+def select_strict_ocr_languages(text: str, auto_secondary: bool = True) -> Tuple[List[str], Dict[str, float]]:
+    """Choose the OCR language set strictly from Latin script, dominant language first.
+
+    The PRIMARY language comes from running body prose (citation lines ignored).  SECONDARY languages are
+    then taken from every line - citations and quotations included, since that is where a Turkish book's
+    English or French sources live - when they make up at least ~4% of the identifiable words (and at least
+    three of them), up to three languages in total: e.g. 'tur+eng', 'eng+tur', 'eng+fra+deu'.
+    `auto_secondary=False` returns the primary language only.
+    Returns (languages, shares of the whole text). Empty list when the text is too short to decide.
+    """
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    body_votes = _language_votes(" ".join(ln for ln in lines if not _is_citation_line(ln)))
+    all_votes = _language_votes(" ".join(lines))
+    body_total, all_total = sum(body_votes.values()), sum(all_votes.values())
+    if body_total < 12.0:
+        if all_total < 12.0:
+            return [], {}
+        body_votes, body_total = all_votes, all_total  # e.g. a bibliography-only sample
+    shares = {k: round(v / all_total, 3) for k, v in all_votes.items()}
+    primary = max(body_votes, key=lambda k: body_votes[k])
+    if not auto_secondary:
+        return [primary], shares
+    ranked = sorted((k for k in all_votes if k != primary), key=lambda k: all_votes[k], reverse=True)
+    languages = [primary]
+    for lang in ranked:
+        if len(languages) >= MAX_OCR_LANGUAGES:
+            break
+        if all_votes[lang] >= 3.0 and all_votes[lang] / all_total >= SECONDARY_LANGUAGE_MIN_SHARE:
+            languages.append(lang)
+    return languages, shares
 
 
 def _quick_tesseract_probe(gray: np.ndarray) -> str:
@@ -3483,12 +3847,16 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
             db_cover = detect_database_cover(doc, quick_ocr_fn=_quick_tesseract_probe)
 
             # 2. Born-Digital Guard (ignoring Page 1 if Page 1 is a database cover)
+            splash_set = {int(pg) for pg in db_cover["pages"]}
+            leading_splash = 0
+            while (leading_splash + 1) in splash_set:
+                leading_splash += 1
             is_born_digital = detect_born_digital(doc, skip_page1=bool(db_cover["detected"]))
 
             # 3. Aspect Ratio & 2-Up Spread Check across ALL pages
             wide_total = 0
             wide_non_cover = 0
-            start_check = 1 if db_cover["detected"] else 0
+            start_check = min(leading_splash, page_count - 1)
             p1_rect = doc[start_check].rect if start_check < page_count else doc[0].rect
             p1_is_portrait = p1_rect.width <= p1_rect.height * 1.1
 
@@ -3516,7 +3884,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
             orientation_jobs: Dict[int, Any] = {}
             sample_rgbs: Dict[int, np.ndarray] = {}
             if not is_born_digital:
-                eligible = [sp for sp in sample_pages if not (db_cover["detected"] and sp == 1 and page_count >= 2)]
+                eligible = [sp for sp in sample_pages if not (sp in splash_set and page_count >= 2)]
                 for sp in eligible[:5]:
                     pix = doc[sp - 1].get_pixmap(dpi=sample_dpi, colorspace=pymupdf.csRGB, alpha=False)
                     sample_rgbs[sp] = _pixmap_to_rgb(pix)
@@ -3570,7 +3938,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
                     or ["tur", "eng"]
                 )
                 detected_langs = strict_latin_ocr_languages(detected_langs)
-                excluded_init = [1] if (db_cover["detected"] and page_count >= 2) else []
+                excluded_init = sorted(splash_set) if page_count >= 2 else []
                 excluded_init = sorted(set(excluded_init) | orphan_page_nums)
                 blank_mode = "drop" if eff_pages < 40 else "keep_white"
 
@@ -3579,9 +3947,9 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
                 if is_restricted:
                     badges.append("PDF Restrictions Detected")
                     reasons.append("Owner/copy restrictions detected → Auto-decrypt via qpdf")
-                if db_cover["detected"]:
-                    badges.append(f"{db_cover['provider']} Cover Detected")
-                    reasons.append(f"{db_cover['provider']} boilerplate cover on p.1 → Auto-marked for removal")
+                if splash_set:
+                    badges.append(f"Splash Pages Detected ({', '.join(sorted(set(db_cover['providers'].values())))})")
+                    reasons.append(f"Digitisation splash pages {sorted(splash_set)} → Auto-marked for removal")
                 for o in orphan_pages:
                     badges.append(f"Adjacent Article p.{o['page']} Excluded")
                     reasons.append(f"p.{o['page']}: {o['reason']} → Auto-excluded (one-click restore)")
@@ -3648,7 +4016,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
                 candidates.sort(key=lambda c: c[0], reverse=True)
                 language_jobs = [
                     probe_pool.submit(lambda g: _quick_tesseract_probe(_normalize_background(g)), g)
-                    for _, g in candidates[:2]
+                    for _, g in candidates[:3]
                 ]
 
             # 6. Raster Diagnosis on Sampled Pages (for Scanned / Photocopy PDFs)
@@ -3668,7 +4036,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
             analyzed_halves = 0
 
             for sp in sample_pages:
-                if db_cover["detected"] and sp == 1 and page_count >= 2:
+                if sp in splash_set and page_count >= 2:
                     continue
                 if sp in orphan_page_nums:
                     continue
@@ -3679,7 +4047,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
                     rgb = _pixmap_to_rgb(pix)
                     del pix
 
-                is_first_kept = sp == (2 if db_cover["detected"] else 1)
+                is_first_kept = sp == leading_splash + 1
                 # Orientation check on up to 4 sampled pages
                 rot_cw = 0
                 if len(rotated_pages_found) < 4 and sp in orientation_jobs:
@@ -3788,10 +4156,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
     deskew_max_angle = 6.0 if max_abs_skew >= 2.5 else 3.0
     threshold = 180 if (bg_strength == "strong" and avg_paper < 218.0) else 185
 
-    if photo_hits_total > 0 or color_cover_detected or eff_pages > 12:
-        output_mode = "hybrid"
-    else:
-        output_mode = "bilevel"
+    quality_mode = "print_ready"  # publisher-grade smooth 8-bit grayscale; Compact 1-Bit is an explicit choice
 
     est_final_pages = eff_pages * (2 if split_2up else 1)
     blank_page_mode = "drop" if est_final_pages < 40 else "keep_white"
@@ -3815,7 +4180,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
     detected_langs = strict_latin_ocr_languages(detected_langs)
 
     preserve_cover_final = bool((eff_pages >= 2) and p1_is_portrait and (split_2up or color_cover_detected) and not db_cover["detected"])
-    excluded_init = [1] if (db_cover["detected"] and page_count >= 2) else []
+    excluded_init = sorted(splash_set) if page_count >= 2 else []
     excluded_init = sorted(set(excluded_init) | orphan_page_nums)
 
     # Build concise summary badges & detailed reasons
@@ -3825,9 +4190,9 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
     if is_restricted:
         badges.append("PDF Unlock")
         reasons.append("Owner/copy restrictions detected → Auto-decrypt via qpdf")
-    if db_cover["detected"]:
-        badges.append(f"{db_cover['provider']} Cover Auto-Excluded")
-        reasons.append(f"{db_cover['provider']} boilerplate cover on p.1 → Auto-marked for removal")
+    if splash_set:
+        badges.append(f"Splash Pages Auto-Excluded ({', '.join(sorted(set(db_cover['providers'].values())))})")
+        reasons.append(f"Digitisation splash pages {sorted(splash_set)} → Auto-marked for removal")
     for o in orphan_pages:
         badges.append(f"Adjacent Article p.{o['page']} Excluded")
         reasons.append(f"p.{o['page']}: {o['reason']} → Auto-excluded (one-click restore)")
@@ -3867,9 +4232,8 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
         reasons.append(f"Page skew measured ({max_abs_skew:.1f}°) → Deskew ±{deskew_max_angle:.0f}°")
     if photo_hits_total > 0 or color_cover_detected:
         badges.append("Hybrid Photo/Color")
-        reasons.append("Photos/color plates detected → Hybrid Lossless Mode")
-    else:
-        badges.append("1-Bit Lossless" if output_mode == "bilevel" else "Hybrid Lossless")
+        reasons.append("Photos/color plates detected → kept as grayscale/colour, never thresholded")
+    badges.append("Print-Ready (Matbaa)")
 
     badges.append("Auto-TOC & Page Labels")
     lang_names = {"tur": "Turkish", "eng": "English", "fra": "French", "deu": "German"}
@@ -3895,8 +4259,8 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
         deskew_max_angle=deskew_max_angle,
         normalize_geometry=True,
         margin_note_safe=False,
-        padding_mm=4.0,
-        output_mode=output_mode,
+        margin_style="book",
+        quality_mode=quality_mode,
         threshold=threshold,
         blank_page_mode=blank_page_mode,
         ocr_languages=detected_langs,
@@ -3915,6 +4279,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
             "born_digital": False,
             "is_restricted": is_restricted,
             "database_cover": db_cover,
+            "splash_pages": sorted(splash_set),
             "wide_spreads_found": wide_total,
             "split_2up": split_2up,
             "color_cover_detected": color_cover_detected,
@@ -3933,7 +4298,7 @@ def analyze_pdf_for_auto_settings(pdf_path: Path) -> Dict[str, Any]:
             "max_detected_skew": round(max_abs_skew, 2),
             "deskew_max_angle": deskew_max_angle,
             "photo_pages_in_sample": photo_hits_total,
-            "output_mode": output_mode,
+            "quality_mode": quality_mode,
             "blank_page_mode": blank_page_mode,
             "language_source": lang_source,
             "detected_languages": detected_langs,

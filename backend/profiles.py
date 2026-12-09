@@ -37,7 +37,10 @@ class CleaningSettings(BaseModel):
     )
     remove_database_cover: bool = Field(
         default=True,
-        description="Automatically drop detected JSTOR/ProQuest/Archive.org boilerplate cover page on page 1",
+        description=(
+            "Automatically drop digitisation splash pages (Internet Archive, Google Books, JSTOR, ProQuest, "
+            "HathiTrust, Project MUSE) at the start or end of the document"
+        ),
     )
     remove_adjacent_orphan_pages: bool = Field(
         default=True,
@@ -108,17 +111,28 @@ class CleaningSettings(BaseModel):
         default=False,
         description="Protect wide margin notes when centering",
     )
+    margin_style: Literal["book", "compact", "custom"] = Field(
+        default="book",
+        description=(
+            "book = generous typographic margins (15 mm sides/top, 17.5 mm bottom); "
+            "compact = tight 6 mm margins for tablets; custom = uniform padding_mm"
+        ),
+    )
     padding_mm: float = Field(
-        default=4.0,
+        default=6.0,
         ge=2.0,
-        le=15.0,
-        description="Sleek tight uniform margin padding in millimeters (default 4.0 mm)",
+        le=25.0,
+        description="Uniform margin in millimeters, used when margin_style is 'custom'",
     )
 
     # Tone, blanks & strict Latin-script OCR
-    output_mode: Literal["hybrid", "bilevel", "grayscale"] = Field(
-        default="hybrid",
-        description="hybrid (auto photo/color + 1-bit text), bilevel (strict 1-bit lossless), or grayscale",
+    quality_mode: Literal["print_ready", "compact_1bit"] = Field(
+        default="print_ready",
+        description=(
+            "print_ready = smooth anti-aliased 8-bit grayscale (publisher quality, lossless Flate); "
+            "compact_1bit = supersampled stroke-safe 1-bit with lossless JBIG2 (smallest files). "
+            "Figures, notation, halftones, faint tables and colour pages always stay grayscale/colour."
+        ),
     )
     threshold: int = Field(default=182, ge=120, le=240, description="Gentle binarization threshold")
     blank_page_mode: Literal["keep_white", "drop"] = Field(
@@ -128,6 +142,10 @@ class CleaningSettings(BaseModel):
     ocr_languages: List[str] = Field(
         default_factory=lambda: ["tur"],
         description="Tesseract OCR languages restricted to detected Latin body languages (tur, eng, fra, deu)",
+    )
+    auto_secondary_language: bool = Field(
+        default=True,
+        description="Keep a recurring secondary language (e.g. English citations in a Turkish text) in the OCR set",
     )
 
     # Per-page overrides (1-based source PDF page indices)

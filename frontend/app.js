@@ -248,6 +248,8 @@
     $("ctrlMarginNoteSafe").checked = !!s.margin_note_safe;
     $("ctrlPaddingMm").value = s.padding_mm;
     $("valPaddingMm").textContent = formatMm(s.padding_mm);
+    $("ctrlMarginStyle").value = s.margin_style || "book";
+    $("customMarginRow").classList.toggle("hidden", $("ctrlMarginStyle").value !== "custom");
 
     $("ctrlDpi").value = String(s.dpi);
     $("ctrlDeskew").value = String(s.deskew_max_angle);
@@ -260,7 +262,8 @@
     $("ctrlDewarpSpine").checked = !!s.dewarp_spine_curvature;
     $("ctrlGentleDespeckle").checked = !!s.gentle_despeckle;
 
-    $("ctrlOutputMode").value = s.output_mode;
+    $("ctrlQualityMode").value = s.quality_mode || "print_ready";
+    $("ctrlAutoSecondaryLang").checked = s.auto_secondary_language !== false;
     $("ctrlThreshold").value = String(s.threshold);
     $("valThreshold").textContent = String(s.threshold);
     $("ctrlBlankMode").value = s.blank_page_mode;
@@ -276,6 +279,13 @@
 
     renderNavDrawerContent();
     updateNavBadge();
+  }
+
+  // Digitisation splash pages (JSTOR, ProQuest, Google Books, Internet Archive ...) found by the analysis
+  function splashPagesOf(f) {
+    const a = (f && f.auto_analysis) || {};
+    if (Array.isArray(a.splash_pages) && a.splash_pages.length) return a.splash_pages;
+    return a.database_cover && a.database_cover.detected ? [1] : [];
   }
 
   function readControlsIntoSettings(markManualOverride = false) {
@@ -294,12 +304,14 @@
       f &&
       f.auto_analysis &&
       f.auto_analysis.database_cover &&
-      f.auto_analysis.database_cover.detected &&
+      splashPagesOf(f).length &&
       prevRemoveCover !== s.remove_database_cover
     ) {
       const excl = new Set(s.excluded_pages || []);
-      if (s.remove_database_cover) excl.add(1);
-      else excl.delete(1);
+      for (const sp of splashPagesOf(f)) {
+        if (s.remove_database_cover) excl.add(sp);
+        else excl.delete(sp);
+      }
       s.excluded_pages = Array.from(excl).sort((a, b) => a - b);
       renderThumbnails();
     }
@@ -324,8 +336,11 @@
     s.keep_page1_color = $("ctrlKeepPage1Color").checked;
     s.normalize_geometry = $("ctrlNormalizeGeometry").checked;
     s.margin_note_safe = $("ctrlMarginNoteSafe").checked;
-    s.padding_mm = Math.min(15, Math.max(2, Number($("ctrlPaddingMm").value) || 4));
+    const marginSlider = $("ctrlPaddingMm");
+    s.padding_mm = Math.min(Number(marginSlider.max) || 25, Math.max(Number(marginSlider.min) || 2, Number(marginSlider.value) || 6));
     $("valPaddingMm").textContent = formatMm(s.padding_mm);
+    s.margin_style = $("ctrlMarginStyle").value;
+    $("customMarginRow").classList.toggle("hidden", s.margin_style !== "custom");
 
     s.dpi = Number($("ctrlDpi").value);
     s.deskew_max_angle = Number($("ctrlDeskew").value);
@@ -338,7 +353,19 @@
     s.dewarp_spine_curvature = $("ctrlDewarpSpine").checked;
     s.gentle_despeckle = $("ctrlGentleDespeckle").checked;
 
-    s.output_mode = $("ctrlOutputMode").value;
+    s.quality_mode = $("ctrlQualityMode").value;
+    const prevAutoSecondary = s.auto_secondary_language !== false;
+    s.auto_secondary_language = $("ctrlAutoSecondaryLang").checked;
+    if (prevAutoSecondary !== s.auto_secondary_language) {
+      // Switching the option re-applies the analysis result: primary language only, or primary + secondaries
+      const detected = (f && f.auto_analysis && f.auto_analysis.detected_languages) || [];
+      if (detected.length) {
+        const wanted = new Set(s.auto_secondary_language ? detected : detected.slice(0, 1));
+        document.querySelectorAll(".ctrl-lang").forEach((cb) => {
+          cb.checked = wanted.has(cb.value);
+        });
+      }
+    }
     s.threshold = Number($("ctrlThreshold").value);
     $("valThreshold").textContent = String(s.threshold);
     s.blank_page_mode = $("ctrlBlankMode").value;
@@ -537,22 +564,25 @@
     $("thumbCountBadge").textContent = String(f.page_count);
     updateThumbSelectionStats();
 
-    if (dbCover.detected && f.page_count >= 2) {
-      const p1Excluded = excludedSet.has(1);
+    const splashPages = splashPagesOf(f);
+    const splashSet = new Set(splashPages);
+    if (splashPages.length && f.page_count >= 2) {
+      const providers = Array.from(new Set(Object.values(dbCover.providers || {}).concat(dbCover.provider ? [dbCover.provider] : [])));
+      const allExcluded = splashPages.every((p) => excludedSet.has(p));
       dbBanner.classList.remove("hidden");
       dbBanner.innerHTML = `
-        <span>${escapeHtml(dbCover.provider)} boilerplate cover page detected on Page 1 — ${p1Excluded ? "auto-excluded from cleaned PDF" : "currently kept in PDF"}.</span>
+        <span>${escapeHtml(providers.join(" / ") || "Digitisation")} splash page${splashPages.length > 1 ? "s" : ""} detected (p. ${splashPages.join(", ")}) — ${allExcluded ? "dropped from cleaned PDF" : "currently kept in PDF"}.</span>
         <button type="button" id="toggleDbCoverBtn" class="btn btn-secondary btn-sm">
-          ${p1Excluded ? "Keep Cover Page 1" : "Exclude Cover Page 1"}
+          ${allExcluded ? "Keep Splash Pages" : "Drop Splash Pages"}
         </button>
       `;
       $("toggleDbCoverBtn").addEventListener("click", () => {
         const set = new Set(s.excluded_pages || []);
-        if (set.has(1)) {
-          set.delete(1);
+        if (splashPages.every((p) => set.has(p))) {
+          splashPages.forEach((p) => set.delete(p));
           s.remove_database_cover = false;
         } else {
-          set.add(1);
+          splashPages.forEach((p) => set.add(p));
           s.remove_database_cover = true;
         }
         s.excluded_pages = Array.from(set).sort((a, b) => a - b);
@@ -612,7 +642,7 @@
     for (let p = 1; p <= f.page_count; p++) {
       const isExcluded = excludedSet.has(p);
       const isPhoto = photoSet.has(p);
-      const isDbCoverPage = dbCover.detected && p === 1;
+      const isDbCoverPage = splashSet.has(p);
       const orphanInfo = orphanByPage.get(p);
 
       const card = document.createElement("div");
@@ -630,7 +660,7 @@
         <div class="thumb-img-wrap" title="Click to toggle Exclude / Include">
           <img src="/api/files/${f.id}/thumbnail/${p}" loading="lazy" alt="Page ${p}">
           ${isExcluded ? `<span class="thumb-status-pill excluded-pill">Excluded</span>` : ""}
-          ${isDbCoverPage ? `<span class="thumb-status-pill db-cover-pill">Database Cover</span>` : ""}
+          ${isDbCoverPage ? `<span class="thumb-status-pill db-cover-pill">Splash Page</span>` : ""}
           ${orphanInfo ? `<span class="thumb-status-pill adjacent-pill" title="${escapeHtml(orphanInfo.reason)}">Adjacent Article</span>` : ""}
           ${isPhoto ? `<span class="thumb-status-pill photo-pill">Color/Photo</span>` : ""}
         </div>
@@ -775,16 +805,15 @@
       const card = document.createElement("div");
       card.className = "preview-item-card";
 
-      const kindLabel =
-        item.render_kind === "vector"
-          ? "Native Vector"
-          : item.render_kind === "bilevel"
-            ? "1-Bit Lossless"
-            : item.render_kind === "color"
-              ? "Color Preserved"
-              : item.render_kind === "grayscale"
-                ? "Grayscale / Photo"
-                : "Blank (Pure White)";
+      const KIND_LABELS = {
+        vector: "Native Vector",
+        bilevel: "1-Bit Lossless",
+        text_gray: "Print-Ready Grayscale",
+        graphic_gray: "Figure / Notation (Grayscale)",
+        photo_gray: "Photo (Grayscale)",
+        color: "Color Preserved",
+      };
+      const kindLabel = KIND_LABELS[item.render_kind] || "Blank (Pure White)";
 
       const ocrText =
         item.ocr_snippet ||
@@ -1298,7 +1327,9 @@
       "ctrlRecoverFaded",
       "ctrlDewarpSpine",
       "ctrlGentleDespeckle",
-      "ctrlOutputMode",
+      "ctrlQualityMode",
+      "ctrlMarginStyle",
+      "ctrlAutoSecondaryLang",
       "ctrlThreshold",
       "ctrlBlankMode",
       "ctrlLinearize",
